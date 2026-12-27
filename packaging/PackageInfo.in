@@ -1,0 +1,27 @@
+name			renku_cast
+version			@VERSION@-1
+architecture	x86_64
+summary			"Pure-Rust AirPlay and Google Cast Sender and Receiver for RenkuOS"
+description		"RenkuCast is a pure-Rust, minimal-dependency AirPlay and Google Cast sender and receiver for RenkuOS built on GPUI. Includes hand-written RFC 6762/6763 mDNS/DNS-SD discovery, CASTV2 Protobuf wire framing, AirPlay RTSP/PIN pairing, LAN-only receiver policy with explicit user consent and 4-digit PIN, and .catkeys localization."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_cast = @VERSION@
+	app:renkucast = @VERSION@
+	cmd:renku_cast = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuCast"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuCast"
+}

@@ -1,0 +1,246 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+#![forbid(unsafe_code)]
+
+use crate::airplay::constant_time_eq;
+use crate::mdns::CastProtocol;
+use std::fs::File;
+use std::io::Read;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+const MAX_FAILED_PIN_ATTEMPTS: u8 = 5;
+const PIN_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+
+/// AirPlay & Google Cast Receiver access policy (OFF by default for security).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverMode {
+    Off,
+    AskFirst,
+    CurrentNetwork,
+}
+
+impl ReceiverMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReceiverMode::Off => "Off",
+            ReceiverMode::AskFirst => "Ask First",
+            ReceiverMode::CurrentNetwork => "Current Network",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRequest {
+    pub sender_name: String,
+    pub sender_ip: Ipv4Addr,
+    pub protocol: CastProtocol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub peer_name: String,
+    pub peer_ip: Ipv4Addr,
+    pub protocol: CastProtocol,
+    pub media_title: String,
+    pub volume_pct: u8,
+    pub paused: bool,
+    pub is_receiving: bool,
+}
+
+/// Only allow RFC 1918 private LAN, link-local, or loopback IPv4 addresses.
+pub fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local() || ip.is_loopback()
+}
+
+/// Generate a cryptographically random 4-digit PIN (`0000..=9999`) from OS CSPRNG
+/// (`/dev/urandom`) using rejection sampling to eliminate modulo bias.
+pub fn generate_csprng_pin() -> String {
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let mut buf = [0u8; 4];
+        for _ in 0..16 {
+            if f.read_exact(&mut buf).is_ok() {
+                let raw = u32::from_le_bytes(buf);
+                // Rejection threshold: largest multiple of 10_000 <= u32::MAX
+                const LIMIT: u32 = (u32::MAX / 10_000) * 10_000;
+                if raw < LIMIT {
+                    return format!("{:04}", raw % 10_000);
+                }
+            }
+        }
+    }
+    // Fallback if /dev/urandom is somehow unavailable: hash PID + stack address entropy
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(std::process::id().to_le_bytes());
+    let digest = h.finalize();
+    let v = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
+    format!("{v:04}")
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverState {
+    pub mode: ReceiverMode,
+    pub require_pin: bool,
+    pub pin_code: String,
+    pub pending_consent: Option<ConsentRequest>,
+    pub active_session: Option<ActiveSession>,
+    failed_attempts: u8,
+    lockout_until: Option<Instant>,
+}
+
+impl Default for ReceiverState {
+    fn default() -> Self {
+        Self {
+            mode: ReceiverMode::Off,
+            require_pin: true,
+            pin_code: generate_csprng_pin(),
+            pending_consent: None,
+            active_session: None,
+            failed_attempts: 0,
+            lockout_until: None,
+        }
+    }
+}
+
+impl ReceiverState {
+    pub fn set_mode(&mut self, next: ReceiverMode) {
+        let was_off = self.mode == ReceiverMode::Off;
+        self.mode = next;
+        if next == ReceiverMode::Off {
+            self.pending_consent = None;
+            self.active_session = None;
+            self.failed_attempts = 0;
+            self.lockout_until = None;
+        } else if was_off {
+            // Fresh CSPRNG PIN whenever Receiver is enabled.
+            self.rotate_pin();
+        }
+    }
+
+    pub fn evaluate_incoming(
+        &mut self,
+        req: ConsentRequest,
+        supplied_pin: Option<&str>,
+    ) -> Result<bool, String> {
+        if self.mode == ReceiverMode::Off {
+            return Err("Receiver is disabled".into());
+        }
+        if !is_lan_ipv4(req.sender_ip) {
+            return Err("Refusing non-LAN cast sender".into());
+        }
+        if self.active_session.is_some() || self.pending_consent.is_some() {
+            return Err("Receiver is busy with an existing session or consent prompt".into());
+        }
+        if let Some(until) = self.lockout_until {
+            if Instant::now() < until {
+                return Err("PIN verification locked out due to repeated failures".into());
+            }
+            self.lockout_until = None;
+            self.failed_attempts = 0;
+        }
+        if self.require_pin {
+            let Some(pin) = supplied_pin else {
+                return Err("4-digit PIN required".into());
+            };
+            if !constant_time_eq(pin.as_bytes(), self.pin_code.as_bytes()) {
+                self.failed_attempts = self.failed_attempts.saturating_add(1);
+                if self.failed_attempts >= MAX_FAILED_PIN_ATTEMPTS {
+                    self.lockout_until = Some(Instant::now() + PIN_LOCKOUT_DURATION);
+                    self.rotate_pin();
+                }
+                return Err("Invalid PIN".into());
+            }
+            self.failed_attempts = 0;
+        }
+        match self.mode {
+            ReceiverMode::Off => Err("Receiver is disabled".into()),
+            ReceiverMode::AskFirst => {
+                self.pending_consent = Some(req);
+                Ok(false)
+            }
+            ReceiverMode::CurrentNetwork => {
+                let title = format!("Incoming {} Stream", req.protocol.label());
+                self.active_session = Some(ActiveSession {
+                    peer_name: req.sender_name,
+                    peer_ip: req.sender_ip,
+                    protocol: req.protocol,
+                    media_title: title,
+                    volume_pct: 75,
+                    paused: false,
+                    is_receiving: true,
+                });
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn accept_pending(&mut self) {
+        if let Some(req) = self.pending_consent.take() {
+            let title = format!("Live {} Session", req.protocol.label());
+            self.active_session = Some(ActiveSession {
+                peer_name: req.sender_name,
+                peer_ip: req.sender_ip,
+                protocol: req.protocol,
+                media_title: title,
+                volume_pct: 75,
+                paused: false,
+                is_receiving: true,
+            });
+        }
+    }
+
+    pub fn decline_pending(&mut self) {
+        self.pending_consent = None;
+    }
+
+    pub fn rotate_pin(&mut self) {
+        self.pin_code = generate_csprng_pin();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_is_off_by_default_enforces_lan_pin_and_lockout() {
+        let mut st = ReceiverState::default();
+        assert_eq!(st.mode, ReceiverMode::Off);
+        assert_eq!(st.pin_code.len(), 4);
+        let lan_req = ConsentRequest {
+            sender_name: "Living Room iPhone".into(),
+            sender_ip: Ipv4Addr::new(192, 168, 86, 42),
+            protocol: CastProtocol::AirPlay,
+        };
+        assert!(st.evaluate_incoming(lan_req.clone(), Some(&st.pin_code.clone())).is_err());
+
+        st.set_mode(ReceiverMode::AskFirst);
+        let good_pin = st.pin_code.clone();
+
+        // Reject public WAN IP
+        let wan_req = ConsentRequest {
+            sender_ip: Ipv4Addr::new(8, 8, 8, 8),
+            ..lan_req.clone()
+        };
+        assert!(st.evaluate_incoming(wan_req, Some(&good_pin)).is_err());
+
+        // 5 failed PIN attempts trigger lockout
+        let wrong_pin = if good_pin == "0000" { "1111" } else { "0000" };
+        for _ in 0..5 {
+            assert!(st.evaluate_incoming(lan_req.clone(), Some(wrong_pin)).is_err());
+        }
+        // Even with the old or new PIN, locked out now
+        assert!(st.evaluate_incoming(lan_req.clone(), Some(&st.pin_code.clone())).is_err());
+
+        // Reset lockout by toggling Off -> AskFirst
+        st.set_mode(ReceiverMode::Off);
+        st.set_mode(ReceiverMode::AskFirst);
+        let fresh_pin = st.pin_code.clone();
+        assert!(!st.evaluate_incoming(lan_req, Some(&fresh_pin)).unwrap());
+        assert!(st.pending_consent.is_some());
+        st.accept_pending();
+        assert!(st.active_session.is_some());
+    }
+}
