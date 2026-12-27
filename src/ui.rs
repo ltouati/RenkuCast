@@ -238,7 +238,7 @@ impl Render for CastView {
                             .justify_center()
                             .text_xs()
                             .text_color(rgb(0xFFFFFF))
-                            .child("◉"),
+                            .child("RC"),
                     )
                     .child(
                         div()
@@ -394,7 +394,7 @@ impl CastView {
                             .child(if self.scanning {
                                 "Scanning…"
                             } else {
-                                "↻ Scan Network"
+                                "Scan Network"
                             }),
                     ),
             )
