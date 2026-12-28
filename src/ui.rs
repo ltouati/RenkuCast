@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use renku_cast::airplay_client::AirPlayClient;
@@ -18,6 +19,7 @@ use renku_cast::receiver_server::{ReceiverEvent, ReceiverServer};
 use renku_cast::stream_server::{ScreenStreamServer, encode_screen_jpeg};
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
+use renku_kit::scrollbar::{ScrollBarState, renku_vertical_scrollbar};
 use std::net::Ipv4Addr;
 use std::sync::mpsc;
 use std::thread;
@@ -34,6 +36,9 @@ pub enum CastTab {
     Receiver,
 }
 
+const VISIBLE_DEVICE_ROWS: usize = 4;
+const SCROLLBAR_HEIGHT_PX: f32 = 300.0;
+
 pub struct CastView {
     focus_handle: FocusHandle,
     theme: HaikuTheme,
@@ -44,6 +49,7 @@ pub struct CastView {
     connect_gen: u64,
     devices: Vec<DiscoveredDevice>,
     selected_device: Option<usize>,
+    device_scroll: ScrollBarState,
     sender_session: Option<ActiveSession>,
     session_cmd_tx: Option<mpsc::Sender<SenderCmd>>,
     session_worker: Option<thread::JoinHandle<()>>,
@@ -96,6 +102,7 @@ impl CastView {
         }
 
         let selected_device = if devices.is_empty() { None } else { Some(0) };
+        let device_scroll = ScrollBarState::with_bounds(devices.len(), VISIBLE_DEVICE_ROWS);
         let mut view = Self {
             focus_handle,
             theme,
@@ -106,6 +113,7 @@ impl CastView {
             connect_gen: 0,
             devices,
             selected_device,
+            device_scroll,
             sender_session: None,
             session_cmd_tx: None,
             session_worker: None,
@@ -142,6 +150,8 @@ impl CastView {
                 view.scanning = false;
                 if !found.is_empty() {
                     view.devices = found;
+                    view.device_scroll
+                        .update_bounds(view.devices.len(), VISIBLE_DEVICE_ROWS);
                     if view.selected_device.is_none_or(|i| i >= view.devices.len()) {
                         view.selected_device = Some(0);
                     }
@@ -369,6 +379,7 @@ impl CastView {
                     _ => self.devices.len() - 1,
                 };
                 self.selected_device = Some(next);
+                self.device_scroll.ensure_visible(next);
                 cx.notify();
             }
             "down" if self.active_tab == CastTab::Sender && !self.devices.is_empty() => {
@@ -377,6 +388,7 @@ impl CastView {
                     None => 0,
                 };
                 self.selected_device = Some(next);
+                self.device_scroll.ensure_visible(next);
                 cx.notify();
             }
             "enter" if self.active_tab == CastTab::Sender => {
@@ -385,6 +397,60 @@ impl CastView {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab != CastTab::Sender || !self.device_scroll.is_scrollable() {
+            return;
+        }
+        let dy = match event.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+        };
+        if dy > 0.05 {
+            self.device_scroll.scroll_by(-1);
+            cx.notify();
+        } else if dy < -0.05 {
+            self.device_scroll.scroll_by(1);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.device_scroll.is_dragging() {
+            return;
+        }
+        let m = self.theme.metrics();
+        let arrow_count = if self.theme.double_arrows { 4.0 } else { 2.0 };
+        let track_h = (SCROLLBAR_HEIGHT_PX - arrow_count * m.scrollbar_breadth).max(m.min_knob_size);
+        let (_, _, travel) = self.device_scroll.thumb_geometry(
+            track_h,
+            self.theme.proportional_scrollbar,
+            m.min_knob_size,
+        );
+        if self
+            .device_scroll
+            .drag_to(f32::from(event.position.y), travel)
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.device_scroll.is_dragging() {
+            self.device_scroll.end_drag();
+            cx.notify();
         }
     }
 
@@ -579,6 +645,8 @@ impl Render for CastView {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(toolbar)
             .child(
                 div()
@@ -658,15 +726,24 @@ impl CastView {
                     )
                     .into_any_element()
             } else {
-                div()
+                let offset = self.device_scroll.offset.min(devices.len());
+                let end = offset.saturating_add(VISIBLE_DEVICE_ROWS).min(devices.len());
+                let is_scrollable = self.device_scroll.is_scrollable();
+                let visible_slice: Vec<(usize, DiscoveredDevice)> = devices
+                    .into_iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(end - offset)
+                    .collect();
+
+                let list_col = div()
                     .id("device-list-scroll")
                     .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .children(devices.into_iter().enumerate().map(|(i, dev)| {
+                    .children(visible_slice.into_iter().map(|(i, dev)| {
                         let is_selected = self.selected_device == Some(i);
                         let is_active = active_ip == Some(dev.ip);
                         let is_connecting = connecting_ip == Some(dev.ip);
@@ -848,7 +925,48 @@ impl CastView {
                             } else {
                                 pal.surface
                             })
-                    }))
+                    }));
+
+                let scrollbar_el = is_scrollable.then(|| {
+                    let entity_step = cx.entity().downgrade();
+                    let entity_page = cx.entity().downgrade();
+                    let entity_thumb = cx.entity().downgrade();
+                    renku_vertical_scrollbar(
+                        &self.theme,
+                        &self.device_scroll,
+                        SCROLLBAR_HEIGHT_PX,
+                        move |delta, _, cx| {
+                            let _ = entity_step.update(cx, |this, cx| {
+                                this.device_scroll.scroll_by(delta);
+                                cx.notify();
+                            });
+                        },
+                        move |delta, _, cx| {
+                            let _ = entity_page.update(cx, |this, cx| {
+                                this.device_scroll.scroll_by(delta);
+                                cx.notify();
+                            });
+                        },
+                        move |ev, _, cx| {
+                            let y = f32::from(ev.position.y);
+                            let _ = entity_thumb.update(cx, |this, cx| {
+                                this.device_scroll.begin_drag(y);
+                                cx.notify();
+                            });
+                        },
+                    )
+                });
+
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .on_scroll(cx.listener(Self::on_scroll))
+                    .child(list_col)
+                    .children(scrollbar_el)
                     .into_any_element()
             })
     }
