@@ -3076,7 +3076,7 @@ dependencies = [
 [[package]]
 name = "renku-mdns"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/RenkuMdns?branch=main#179645026087b99f8ae17af385b881f86896d35c"
+source = "git+https://github.com/ltouati/RenkuMdns?branch=main#8a184445f5a3c10b1eebcc8ae547a1b9c474a6e8"
 dependencies = [
  "serde",
  "serde_json",
