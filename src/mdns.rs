@@ -4,8 +4,11 @@
 #![forbid(unsafe_code)]
 
 use crate::receiver::is_lan_ipv4;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::time::{Duration, Instant};
+use renku_mdns::cache::ResolvedService;
+use renku_mdns::client::{MdnsClient, browse_direct};
+use renku_mdns::wire::ServiceRegistration;
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
 pub const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
@@ -570,6 +573,7 @@ pub fn clean_instance_name(raw: &str) -> String {
 
 /// Parses DNS TXT record rdata (`<len><key=value>...`) and extracts `fn` (friendly name)
 /// and `md` (model) when present.
+#[cfg(test)]
 fn parse_txt_friendly_and_model(rdata: &[u8]) -> (Option<String>, Option<String>) {
     let mut friendly = None;
     let mut model = None;
@@ -624,50 +628,202 @@ pub fn deduplicate_devices(devices: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevi
     out
 }
 
-/// Perform a bounded non-blocking mDNS multicast discovery burst on `224.0.0.251:5353`
-/// with a strict total deadline and LAN-only IPv4 filtering.
+/// Builds a `renku_mdns::wire::ServiceRegistration` for `_airplay._tcp.local` so
+/// `renku-cast` can advertise via the shared `renku-mdnsd` daemon without competing
+/// for UDP port 5353.
+pub fn build_airplay_registration(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+    opts: AirPlayTxtOptions<'_>,
+) -> ServiceRegistration {
+    let clean_name = sanitize_mdns_label(device_name, 63);
+    let label = if clean_name.is_empty() {
+        "RenkuOS".to_string()
+    } else {
+        clean_name
+    };
+    let (mac_colon, _) = opts
+        .device_mac_override
+        .and_then(parse_valid_mac_override)
+        .unwrap_or_else(|| device_mac_hex(ip));
+    let features = opts
+        .features_override
+        .filter(|s| valid_features_str(s))
+        .unwrap_or(AIRPLAY_FEATURES);
+    let pk = opts
+        .pk_hex
+        .filter(|s| valid_pk_hex(s))
+        .unwrap_or(DEFAULT_AIRPLAY_PK_HEX);
+    let pw = if opts.require_pin { "pw=true" } else { "pw=false" };
+    ServiceRegistration {
+        instance_label: label,
+        service_type: SERVICE_AIRPLAY.into(),
+        subtypes: Vec::new(),
+        hostname: hostname.to_string(),
+        ip,
+        port,
+        txt: vec![
+            format!("deviceid={mac_colon}"),
+            format!("features={features}"),
+            "flags=0x4".into(),
+            pw.into(),
+            "model=AppleTV3,2".into(),
+            format!("pk={pk}"),
+            format!("pi={AIRPLAY_PI_UUID}"),
+            "srcvers=220.68".into(),
+            "vv=2".into(),
+        ],
+        ttl,
+    }
+}
+
+/// Builds a `renku_mdns::wire::ServiceRegistration` for `_raop._tcp.local`.
+pub fn build_raop_registration(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+    opts: AirPlayTxtOptions<'_>,
+) -> ServiceRegistration {
+    let clean_name = sanitize_mdns_label(device_name, 50);
+    let label = if clean_name.is_empty() {
+        "RenkuOS"
+    } else {
+        clean_name.as_str()
+    };
+    let (_, mac_compact) = opts
+        .device_mac_override
+        .and_then(parse_valid_mac_override)
+        .unwrap_or_else(|| device_mac_hex(ip));
+    let features = opts
+        .features_override
+        .filter(|s| valid_features_str(s))
+        .unwrap_or(AIRPLAY_FEATURES);
+    let pk = opts
+        .pk_hex
+        .filter(|s| valid_pk_hex(s))
+        .unwrap_or(DEFAULT_AIRPLAY_PK_HEX);
+    let pw = if opts.require_pin { "pw=true" } else { "pw=false" };
+    let sf = if opts.require_pin { "sf=0x84" } else { "sf=0x4" };
+    ServiceRegistration {
+        instance_label: format!("{mac_compact}@{label}"),
+        service_type: SERVICE_RAOP.into(),
+        subtypes: Vec::new(),
+        hostname: hostname.to_string(),
+        ip,
+        port,
+        txt: vec![
+            "ch=2".into(),
+            "cn=0,1,2,3".into(),
+            "da=true".into(),
+            "et=0,3,5".into(),
+            "vv=2".into(),
+            format!("ft={features}"),
+            "am=AppleTV3,2".into(),
+            "md=0,1,2".into(),
+            "rhd=5.6.0.0".into(),
+            pw.into(),
+            "sr=44100".into(),
+            "ss=16".into(),
+            "sv=false".into(),
+            "tp=UDP".into(),
+            "txtvers=1".into(),
+            sf.into(),
+            "vs=220.68".into(),
+            "vn=65537".into(),
+            format!("pk={pk}"),
+        ],
+        ttl,
+    }
+}
+
+/// Converts a shared `renku_mdns::cache::ResolvedService` into a Cast `DiscoveredDevice`.
+pub fn resolved_service_to_cast_device(svc: &ResolvedService) -> Option<DiscoveredDevice> {
+    let ip = svc.ip?;
+    if !is_lan_ipv4(ip) {
+        return None;
+    }
+    let protocol = if svc.service_type.contains("_googlecast") {
+        CastProtocol::GoogleCast
+    } else if svc.service_type.contains("_raop") {
+        CastProtocol::RaopAudio
+    } else if svc.service_type.contains("_airplay") {
+        CastProtocol::AirPlay
+    } else {
+        return None;
+    };
+    let raw_label = svc
+        .instance_name
+        .split('.')
+        .next()
+        .unwrap_or("Cast Device");
+    let cleaned = clean_instance_name(raw_label);
+    let txt_fn = svc
+        .txt
+        .get("fn")
+        .and_then(|v| v.as_deref())
+        .map(sanitize_display_name)
+        .filter(|s| !s.is_empty());
+    let txt_md = svc
+        .txt
+        .get("md")
+        .and_then(|v| v.as_deref())
+        .map(sanitize_display_name)
+        .filter(|s| !s.is_empty());
+    let name = txt_fn
+        .or_else(|| (!cleaned.is_empty()).then_some(cleaned))
+        .unwrap_or_else(|| "Cast Device".into());
+    let model = txt_md.unwrap_or_else(|| protocol.label().to_string());
+    let port = if svc.port != 0 {
+        svc.port
+    } else {
+        match protocol {
+            CastProtocol::GoogleCast => 8009,
+            CastProtocol::AirPlay | CastProtocol::RaopAudio => 7000,
+        }
+    };
+    Some(DiscoveredDevice {
+        name,
+        host: sanitize_display_name(&svc.instance_name),
+        ip,
+        port,
+        protocol,
+        model,
+    })
+}
+
+/// Perform a bounded mDNS discovery burst via the shared `renku-mdnsd` daemon,
+/// falling back to a direct ephemeral UDP browse when `renku-mdnsd` is not running.
 pub fn discover_lan_devices(total_budget: Duration) -> Vec<DiscoveredDevice> {
     let budget = total_budget.min(Duration::from_millis(600));
-    let deadline = Instant::now() + budget;
-    let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) else {
-        return Vec::new();
-    };
-    let target = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
+    let services = [SERVICE_AIRPLAY, SERVICE_RAOP, SERVICE_GOOGLECAST];
+    let client = MdnsClient::default();
 
-    for svc in [SERVICE_AIRPLAY, SERVICE_RAOP, SERVICE_GOOGLECAST] {
-        if let Ok(q) = encode_ptr_query(svc) {
-            let _ = sock.send_to(&q, target);
-        }
-    }
-
-    let mut found = Vec::new();
-    let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
-    for _ in 0..8 {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        let _ = sock.set_read_timeout(Some(remaining));
-        match sock.recv_from(&mut buf) {
-            Ok((n, src)) => {
-                if let std::net::SocketAddr::V4(v4) = src
-                    && is_lan_ipv4(*v4.ip())
-                    && let Some(dev) = parse_mdns_response(&buf[..n], *v4.ip())
-                    && !found
-                        .iter()
-                        .any(|d: &DiscoveredDevice| d.ip == dev.ip && d.protocol == dev.protocol)
-                {
-                    found.push(dev);
-                }
+    let resolved: Vec<ResolvedService> = if client.ping().is_ok() {
+        let per_svc = (budget / 3).max(Duration::from_millis(40));
+        let mut all = Vec::new();
+        for svc in services {
+            if let Ok(mut list) = client.browse(svc, per_svc) {
+                all.append(&mut list);
             }
-            Err(_) => break,
         }
-    }
+        all
+    } else {
+        browse_direct(&services, budget)
+    };
+
+    let found: Vec<DiscoveredDevice> = resolved
+        .iter()
+        .filter_map(resolved_service_to_cast_device)
+        .collect();
     deduplicate_devices(found)
 }
 
+#[cfg(test)]
 fn parse_mdns_response(packet: &[u8], sender_ip: Ipv4Addr) -> Option<DiscoveredDevice> {
     if packet.len() < 12 || packet.len() > MAX_MDNS_PACKET_BYTES {
         return None;
@@ -950,5 +1106,54 @@ mod tests {
         let mut buf = vec![0xDE, 0xAD];
         assert!(encode_dns_name("ok..bad", &mut buf).is_err());
         assert_eq!(buf, vec![0xDE, 0xAD]);
+    }
+
+    #[test]
+    fn converts_shared_renku_mdns_resolved_service_and_builds_registrations() {
+        let ip = Ipv4Addr::new(192, 168, 86, 44);
+        let reg = build_airplay_registration(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            AirPlayTxtOptions::default(),
+        );
+        assert_eq!(reg.full_instance_name(), "RenkuOS._airplay._tcp.local");
+        assert_eq!(reg.port, 7000);
+
+        let raop = build_raop_registration(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            AirPlayTxtOptions {
+                require_pin: true,
+                ..Default::default()
+            },
+        );
+        assert!(raop.txt.iter().any(|t| t == "pw=true"));
+        assert!(raop.txt.iter().any(|t| t == "sf=0x84"));
+
+        let mut txt = std::collections::BTreeMap::new();
+        txt.insert("fn".into(), Some("Living Room TV".into()));
+        txt.insert("md".into(), Some("Chromecast".into()));
+        let svc = ResolvedService {
+            instance_name: "Chromecast-1234567890abcdef1234567890abcdef._googlecast._tcp.local"
+                .into(),
+            service_type: SERVICE_GOOGLECAST.into(),
+            subtypes: vec![],
+            hostname: "chromecast.local".into(),
+            ip: Some(ip),
+            ipv6: None,
+            port: 8009,
+            txt,
+        };
+        let dev = resolved_service_to_cast_device(&svc).expect("convert cast device");
+        assert_eq!(dev.protocol, CastProtocol::GoogleCast);
+        assert_eq!(dev.name, "Living Room TV");
+        assert_eq!(dev.model, "Chromecast");
+        assert_eq!(dev.port, 8009);
     }
 }

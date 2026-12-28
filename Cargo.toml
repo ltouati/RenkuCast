@@ -23,6 +23,7 @@ jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
 num-bigint = { version = "0.4", default-features = false }
 plist = "1.7"
 renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-mdns = { git = "https://github.com/ltouati/RenkuMdns", branch = "main" }
 renku-screen-grab = { path = "crates/screen-grab" }
 renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }

@@ -16,10 +16,11 @@
 use crate::airplay_client::AirPlayClient;
 use crate::hap::csprng_bytes;
 use crate::mdns::{
-    AirPlayTxtOptions, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, device_mac_hex,
-    encode_airplay_announcement_with_options, encode_raop_announcement_with_options,
-    query_matches_airplay,
+    AirPlayTxtOptions, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, build_airplay_registration,
+    build_raop_registration, device_mac_hex, encode_airplay_announcement_with_options,
+    encode_raop_announcement_with_options, query_matches_airplay,
 };
+use renku_mdns::client::MdnsClient;
 use crate::receiver::{ReceiverMode, is_lan_ipv4};
 use crate::receiver_server::detect_lan_ipv4;
 use renku_kit::os_util::{create_private_new_file, open_private_file_trunc, user_home_dir};
@@ -345,6 +346,47 @@ impl CompanionReceiver {
                 log_line(&mut mdns_log, "waiting for LAN IPv4 before starting mDNS announcer");
                 thread::sleep(Duration::from_millis(500));
             };
+
+            // Prefer shared renku-mdnsd daemon when available to avoid UDP 5353 conflicts
+            let mdns_client = MdnsClient::default();
+            if mdns_client.ping().is_ok() {
+                let opts = AirPlayTxtOptions {
+                    pk_hex: live_pk_hex.as_deref(),
+                    require_pin,
+                    features_override: live_features.as_deref(),
+                    device_mac_override: Some(mac_owned.as_str()),
+                };
+                let ap_reg = build_airplay_registration(
+                    &name_owned,
+                    &hostname,
+                    ip,
+                    COMPANION_PORT,
+                    120,
+                    opts,
+                );
+                let raop_reg = build_raop_registration(
+                    &name_owned,
+                    &hostname,
+                    ip,
+                    COMPANION_PORT,
+                    120,
+                    opts,
+                );
+                let ap_inst = ap_reg.full_instance_name();
+                let raop_inst = raop_reg.full_instance_name();
+                if mdns_client.register(ap_reg).is_ok() && mdns_client.register(raop_reg).is_ok() {
+                    log_line(
+                        &mut mdns_log,
+                        &format!("registered AirPlay + RAOP via shared renku-mdnsd ip={ip}"),
+                    );
+                    while !stop_bg.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    let _ = mdns_client.unregister(&ap_inst);
+                    let _ = mdns_client.unregister(&raop_inst);
+                    return;
+                }
+            }
 
             let (sock, on_mdns_port) =
                 match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT)) {
