@@ -350,9 +350,15 @@ impl CompanionReceiver {
     }
 
     /// Returns `true` once when the active companion video stream closes
-    /// (e.g. when the iPhone or Mac turns AirPlay Screen Mirroring off).
+    /// (e.g. when the iPhone or Mac turns AirPlay Screen Mirroring off),
+    /// draining any stale frames buffered from the ended session.
     pub fn take_stream_ended(&self) -> bool {
-        self.stream_ended.swap(false, Ordering::AcqRel)
+        if self.stream_ended.swap(false, Ordering::AcqRel) {
+            while self.frame_rx.try_recv().is_ok() {}
+            true
+        } else {
+            false
+        }
     }
 
     pub fn stop(&mut self) {
@@ -614,10 +620,20 @@ mod tests {
         let mut total = 0u64;
         handle_frame_stream(&mut with_frame.as_slice(), &stop, &tx, &ended, &mut total, &mut None);
         assert_eq!(total, 1);
-        assert!(rx.try_recv().is_ok());
-        assert!(ended.swap(false, Ordering::AcqRel));
+        let dummy = CompanionReceiver {
+            child: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            stream_ended: Arc::new(AtomicBool::new(ended.load(Ordering::Acquire))),
+            announcer: None,
+            frame_worker: None,
+            frame_rx: rx,
+        };
+        assert!(dummy.take_stream_ended());
+        // Stale buffered frame from the ended session must be drained so it cannot re-open the window.
+        assert!(dummy.try_recv_latest_frame().is_none());
 
         // Empty disconnect (no frames) must not falsely signal stream ended.
+        ended.store(false, Ordering::Release);
         let empty: &[u8] = b"";
         handle_frame_stream(&mut &empty[..], &stop, &tx, &ended, &mut total, &mut None);
         assert!(!ended.load(Ordering::Acquire));
