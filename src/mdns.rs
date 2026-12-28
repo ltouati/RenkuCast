@@ -282,7 +282,7 @@ pub fn encode_raop_announcement_with_options(
     let ft_kv = format!("ft={AIRPLAY_FEATURES}");
     let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
     let pw_kv = if require_pin { "pw=true" } else { "pw=false" };
-    let sf_kv = if require_pin { "sf=0x8c" } else { "sf=0x4" };
+    let sf_kv = if require_pin { "sf=0x84" } else { "sf=0x4" };
     let txt_entries = [
         "ch=2",
         "cn=0,1,2,3",
@@ -797,6 +797,6 @@ mod tests {
         )
         .unwrap();
         assert!(pin_raop.windows(7).any(|w| w == b"pw=true"));
-        assert!(pin_raop.windows(7).any(|w| w == b"sf=0x8c"));
+        assert!(pin_raop.windows(7).any(|w| w == b"sf=0x84"));
     }
 }

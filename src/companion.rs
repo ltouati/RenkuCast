@@ -189,9 +189,9 @@ impl CompanionReceiver {
         if mode == ReceiverMode::AskFirst {
             if let Some(p) = pin.filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
             {
-                cmd.arg("-pin").arg(p);
+                cmd.arg("-pw").arg(p);
             } else {
-                cmd.arg("-pin");
+                cmd.arg("-pw");
             }
         }
         let mut child = match cmd.spawn() {
