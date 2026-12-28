@@ -15,8 +15,9 @@
 
 use crate::airplay_client::AirPlayClient;
 use crate::mdns::{
-    MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement_with_options,
-    encode_raop_announcement_with_options, query_matches_airplay,
+    AirPlayTxtOptions, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT,
+    encode_airplay_announcement_with_options, encode_raop_announcement_with_options,
+    query_matches_airplay,
 };
 use crate::receiver::is_lan_ipv4;
 use crate::receiver::ReceiverMode;
@@ -74,6 +75,7 @@ pub struct CompanionReceiver {
     announcer: Option<JoinHandle<()>>,
     frame_worker: Option<JoinHandle<()>>,
     frame_rx: Receiver<Vec<u8>>,
+    reg_file: Option<PathBuf>,
 }
 
 impl CompanionReceiver {
@@ -186,13 +188,17 @@ impl CompanionReceiver {
             .stdin(Stdio::null())
             .stdout(child_stdout)
             .stderr(child_stderr);
+        let mut reg_file: Option<PathBuf> = None;
         if mode == ReceiverMode::AskFirst {
+            let reg_path = prepare_empty_register_file()?;
             if let Some(p) = pin.filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
             {
-                cmd.arg("-pw").arg(p);
+                cmd.arg("-pin").arg(p);
             } else {
-                cmd.arg("-pw");
+                cmd.arg("-pin");
             }
+            cmd.arg("-reg").arg(&reg_path);
+            reg_file = Some(reg_path);
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -214,14 +220,15 @@ impl CompanionReceiver {
             return Err(format!("companion receiver exited immediately ({status})"));
         }
 
-        // Probe uxplay's live GET /info binary plist so our mDNS TXT `pk` matches
-        // uxplay's Ed25519 public key byte-for-byte (required by iOS Screen Mirroring).
-        let live_pk_hex = probe_companion_pk_hex(COMPANION_PORT);
+        // Probe uxplay's live GET /info binary plist so our mDNS TXT `pk` and
+        // `features` match uxplay byte-for-byte (required by iOS Screen Mirroring).
+        let (live_pk_hex, live_features) = probe_companion_info(COMPANION_PORT);
         log_line(
             &mut log_file,
             &format!(
-                "probed pk={}",
-                live_pk_hex.as_deref().unwrap_or("<NONE - probe failed>")
+                "probed pk={} features={}",
+                live_pk_hex.as_deref().unwrap_or("<NONE - probe failed>"),
+                live_features.as_deref().unwrap_or("<default>")
             ),
         );
 
@@ -271,14 +278,18 @@ impl CompanionReceiver {
                 let Some(cur_ip) = detect_lan_ipv4() else {
                     return;
                 };
+                let opts = AirPlayTxtOptions {
+                    pk_hex: live_pk_hex.as_deref(),
+                    require_pin,
+                    features_override: live_features.as_deref(),
+                };
                 if let Ok(pkt) = encode_airplay_announcement_with_options(
                     &name_owned,
                     &hostname,
                     cur_ip,
                     COMPANION_PORT,
                     ttl,
-                    live_pk_hex.as_deref(),
-                    require_pin,
+                    opts,
                 ) {
                     let _ = sock.send_to(&pkt, target);
                 }
@@ -288,8 +299,7 @@ impl CompanionReceiver {
                     cur_ip,
                     COMPANION_PORT,
                     ttl,
-                    live_pk_hex.as_deref(),
-                    require_pin,
+                    opts,
                 ) {
                     let _ = sock.send_to(&pkt, target);
                 }
@@ -340,6 +350,7 @@ impl CompanionReceiver {
             announcer: Some(announcer),
             frame_worker: Some(frame_worker),
             frame_rx,
+            reg_file,
         })
     }
 
@@ -375,6 +386,9 @@ impl CompanionReceiver {
         }
         if let Some(h) = self.frame_worker.take() {
             let _ = h.join();
+        }
+        if let Some(reg) = self.reg_file.take() {
+            let _ = std::fs::remove_file(reg);
         }
     }
 }
@@ -524,24 +538,52 @@ impl Drop for CompanionReceiver {
     }
 }
 
-fn probe_companion_pk_hex(port: u16) -> Option<String> {
+fn prepare_empty_register_file() -> Result<PathBuf, String> {
+    let path = std::env::temp_dir().join(format!("renku-cast-uxplay-{}.reg", std::process::id()));
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|e| format!("failed to prepare companion pairing register: {e}"))?;
+    Ok(path)
+}
+
+fn format_features_txt(features: u64) -> String {
+    let lo = (features & 0xFFFF_FFFF) as u32;
+    let hi = (features >> 32) as u32;
+    format!("0x{lo:X},0x{hi:X}")
+}
+
+fn probe_companion_info(port: u16) -> (Option<String>, Option<String>) {
     for _ in 0..5 {
         if let Ok(resp) = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port)
             && resp.status_code == 200
             && let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&resp.body)
-            && let Some(plist::Value::Data(pk_bytes)) = dict.get("pk")
-            && pk_bytes.len() == 32
         {
-            let mut hex = String::with_capacity(64);
-            for b in pk_bytes {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{b:02x}");
+            let pk_hex = dict
+                .get("pk")
+                .and_then(|v| v.as_data())
+                .filter(|b| b.len() == 32)
+                .map(|pk_bytes| {
+                    let mut hex = String::with_capacity(64);
+                    for b in pk_bytes {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut hex, "{b:02x}");
+                    }
+                    hex
+                });
+            let features = dict
+                .get("features")
+                .and_then(|v| v.as_unsigned_integer())
+                .map(format_features_txt);
+            if pk_hex.is_some() {
+                return (pk_hex, features);
             }
-            return Some(hex);
         }
         thread::sleep(Duration::from_millis(120));
     }
-    None
+    (None, None)
 }
 
 #[cfg(test)]
@@ -630,6 +672,7 @@ mod tests {
             announcer: None,
             frame_worker: None,
             frame_rx: rx,
+            reg_file: None,
         };
         assert!(dummy.take_stream_ended());
         // Stale buffered frame from the ended session must be drained so it cannot re-open the window.
@@ -640,5 +683,15 @@ mod tests {
         let empty: &[u8] = b"";
         handle_frame_stream(&mut &empty[..], &stop, &tx, &ended, &mut total, &mut None);
         assert!(!ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn formats_live_airplay_features_and_creates_empty_register_file() {
+        assert_eq!(format_features_txt(0x5A7F_FEE6), "0x5A7FFEE6,0x0");
+        assert_eq!(format_features_txt(0x527F_FEE6), "0x527FFEE6,0x0");
+        let reg = prepare_empty_register_file().expect("register file");
+        assert!(reg.is_file());
+        assert_eq!(std::fs::metadata(&reg).unwrap().len(), 0);
+        let _ = std::fs::remove_file(reg);
     }
 }

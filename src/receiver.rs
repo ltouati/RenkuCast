@@ -270,7 +270,7 @@ mod tests {
         // Portrait iPhone (1170x2532) -> tall phone window capped at 780px height
         let (pw, ph) = compute_mirror_window_size(1170, 2532);
         assert!((ph - 780.0).abs() < 1.0);
-        assert!(pw >= 355.0 && pw <= 365.0);
+        assert!((355.0..=365.0).contains(&pw));
 
         // Landscape 16:9 (1920x1080) -> 960x540
         let (lw, lh) = compute_mirror_window_size(1920, 1080);

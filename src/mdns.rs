@@ -171,6 +171,14 @@ pub fn encode_airplay_announcement(
     encode_airplay_announcement_with_pk(device_name, hostname, ip, port, ttl, None)
 }
 
+/// Optional overrides for AirPlay / RAOP Bonjour TXT advertisement records.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AirPlayTxtOptions<'a> {
+    pub pk_hex: Option<&'a str>,
+    pub require_pin: bool,
+    pub features_override: Option<&'a str>,
+}
+
 /// Same as [`encode_airplay_announcement`] with an optional 64-hex-char Ed25519
 /// `pk` matching the live receiver's `GET /info` public key.
 pub fn encode_airplay_announcement_with_pk(
@@ -181,19 +189,28 @@ pub fn encode_airplay_announcement_with_pk(
     ttl: u32,
     pk_hex: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    encode_airplay_announcement_with_options(device_name, hostname, ip, port, ttl, pk_hex, false)
+    encode_airplay_announcement_with_options(
+        device_name,
+        hostname,
+        ip,
+        port,
+        ttl,
+        AirPlayTxtOptions {
+            pk_hex,
+            ..Default::default()
+        },
+    )
 }
 
-/// Same as [`encode_airplay_announcement_with_pk`] with explicit PIN-requirement
-/// flag (`pw=true` when `require_pin` is set so iOS prompts for the 4-digit PIN).
+/// Same as [`encode_airplay_announcement_with_pk`] with explicit TXT options
+/// (`pw=true` when `require_pin` is set and optional live `features` bitmask).
 pub fn encode_airplay_announcement_with_options(
     device_name: &str,
     hostname: &str,
     ip: Ipv4Addr,
     port: u16,
     ttl: u32,
-    pk_hex: Option<&str>,
-    require_pin: bool,
+    opts: AirPlayTxtOptions<'_>,
 ) -> Result<Vec<u8>, String> {
     let clean_name = sanitize_mdns_label(device_name, 63);
     let label = if clean_name.is_empty() {
@@ -204,10 +221,10 @@ pub fn encode_airplay_announcement_with_options(
     let instance = format!("{label}.{SERVICE_AIRPLAY}");
     let (mac_colon, _) = device_mac_hex(ip);
     let deviceid_kv = format!("deviceid={mac_colon}");
-    let features_kv = format!("features={AIRPLAY_FEATURES}");
+    let features_kv = format!("features={}", opts.features_override.unwrap_or(AIRPLAY_FEATURES));
     let pi_kv = format!("pi={AIRPLAY_PI_UUID}");
-    let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
-    let pw_kv = if require_pin { "pw=true" } else { "pw=false" };
+    let pk_kv = format!("pk={}", opts.pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    let pw_kv = if opts.require_pin { "pw=true" } else { "pw=false" };
     // Exact AirPlay Video/Screen-Mirroring/Audio TXT keys required by iOS
     let txt_entries = [
         deviceid_kv.as_str(),
@@ -256,19 +273,28 @@ pub fn encode_raop_announcement_with_pk(
     ttl: u32,
     pk_hex: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    encode_raop_announcement_with_options(device_name, hostname, ip, port, ttl, pk_hex, false)
+    encode_raop_announcement_with_options(
+        device_name,
+        hostname,
+        ip,
+        port,
+        ttl,
+        AirPlayTxtOptions {
+            pk_hex,
+            ..Default::default()
+        },
+    )
 }
 
-/// Same as [`encode_raop_announcement_with_pk`] with explicit PIN-requirement
-/// flag (`pw=true` + `sf=0x8c` when `require_pin` is set).
+/// Same as [`encode_raop_announcement_with_pk`] with explicit TXT options
+/// (`pw=true` + `sf=0x84` when `require_pin` is set and optional live `features`).
 pub fn encode_raop_announcement_with_options(
     device_name: &str,
     hostname: &str,
     ip: Ipv4Addr,
     port: u16,
     ttl: u32,
-    pk_hex: Option<&str>,
-    require_pin: bool,
+    opts: AirPlayTxtOptions<'_>,
 ) -> Result<Vec<u8>, String> {
     // 13-byte `<12-hex>@` prefix leaves 50 UTF-8 bytes for the RFC 1035 63-byte label cap.
     let clean_name = sanitize_mdns_label(device_name, 50);
@@ -279,10 +305,10 @@ pub fn encode_raop_announcement_with_options(
     };
     let (_, mac_compact) = device_mac_hex(ip);
     let instance = format!("{mac_compact}@{label}.{SERVICE_RAOP}");
-    let ft_kv = format!("ft={AIRPLAY_FEATURES}");
-    let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
-    let pw_kv = if require_pin { "pw=true" } else { "pw=false" };
-    let sf_kv = if require_pin { "sf=0x84" } else { "sf=0x4" };
+    let ft_kv = format!("ft={}", opts.features_override.unwrap_or(AIRPLAY_FEATURES));
+    let pk_kv = format!("pk={}", opts.pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    let pw_kv = if opts.require_pin { "pw=true" } else { "pw=false" };
+    let sf_kv = if opts.require_pin { "sf=0x84" } else { "sf=0x4" };
     let txt_entries = [
         "ch=2",
         "cn=0,1,2,3",
@@ -774,15 +800,18 @@ mod tests {
         // Responses must never be treated as queries
         assert!(!query_matches_airplay(&airplay_pkt, "renkuos.local"));
 
-        // AskFirst PIN mode advertises pw=true and sf=0x8c
+        // AskFirst PIN mode advertises pw=true and sf=0x84
+        let pin_opts = AirPlayTxtOptions {
+            require_pin: true,
+            ..Default::default()
+        };
         let pin_ap = encode_airplay_announcement_with_options(
             "RenkuOS",
             "renkuos.local",
             ip,
             7000,
             120,
-            None,
-            true,
+            pin_opts,
         )
         .unwrap();
         assert!(pin_ap.windows(7).any(|w| w == b"pw=true"));
@@ -792,8 +821,7 @@ mod tests {
             ip,
             7000,
             120,
-            None,
-            true,
+            pin_opts,
         )
         .unwrap();
         assert!(pin_raop.windows(7).any(|w| w == b"pw=true"));
