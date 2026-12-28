@@ -12,6 +12,7 @@ use gpui::{
 use std::sync::Arc;
 use renku_cast::airplay_client::AirPlayClient;
 use renku_cast::castv2_client::CastV2Client;
+use renku_cast::companion::{CompanionReceiver, find_companion_binary};
 use renku_cast::i18n::Catalog;
 use renku_cast::mdns::{CastProtocol, DiscoveredDevice, discover_lan_devices};
 use renku_cast::receiver::{
@@ -55,8 +56,11 @@ pub struct CastView {
     sender_session: Option<ActiveSession>,
     session_cmd_tx: Option<mpsc::Sender<SenderCmd>>,
     session_worker: Option<thread::JoinHandle<()>>,
+    pin_prompt_device: Option<DiscoveredDevice>,
+    pin_input: String,
     receiver: ReceiverState,
     receiver_server: Option<ReceiverServer>,
+    companion_receiver: Option<CompanionReceiver>,
     received_image: Option<Arc<RenderImage>>,
     _receiver_poll_task: Option<gpui::Task<()>>,
     banner: Option<(String, bool, Instant)>,
@@ -120,8 +124,11 @@ impl CastView {
             sender_session: None,
             session_cmd_tx: None,
             session_worker: None,
+            pin_prompt_device: None,
+            pin_input: String::new(),
             receiver,
             receiver_server: None,
+            companion_receiver: None,
             received_image: None,
             _receiver_poll_task: None,
             banner: None,
@@ -194,6 +201,17 @@ impl CastView {
         }
 
         self.disconnect_active_session_async(cx);
+        self.pin_prompt_device = None;
+        self.pin_input.clear();
+        self.start_connect_with_pin(dev, None, cx);
+    }
+
+    fn start_connect_with_pin(
+        &mut self,
+        dev: DiscoveredDevice,
+        pin: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         let gen_id = self.connect_gen;
         self.connecting_ip = Some(dev.ip);
@@ -202,9 +220,10 @@ impl CastView {
 
         cx.spawn(async move |this, cx| {
             let dev_bg = dev.clone();
+            let pin_bg = pin.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { open_real_cast_session(&dev_bg) })
+                .spawn(async move { open_real_cast_session(&dev_bg, pin_bg.as_deref()) })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
@@ -222,6 +241,8 @@ impl CastView {
                 view.connecting_ip = None;
                 match result {
                     Ok((cmd_tx, worker, detail)) => {
+                        view.pin_prompt_device = None;
+                        view.pin_input.clear();
                         view.session_cmd_tx = Some(cmd_tx);
                         view.session_worker = Some(worker);
                         view.sender_session = Some(ActiveSession {
@@ -236,7 +257,13 @@ impl CastView {
                         view.banner = None;
                     }
                     Err(err) => {
-                        view.set_banner(err, true);
+                        if err.contains("HAP error [02]") || err.contains("auth rejected") {
+                            view.pin_prompt_device = Some(dev.clone());
+                            view.pin_input.clear();
+                            view.set_banner(view.tr("Enter the 4-digit PIN shown on your TV"), false);
+                        } else {
+                            view.set_banner(err, true);
+                        }
                     }
                 }
                 cx.notify();
@@ -282,16 +309,48 @@ impl CastView {
         if next == ReceiverMode::Off {
             self._receiver_poll_task = None;
             self.received_image = None;
+            if let Some(mut comp) = self.companion_receiver.take() {
+                comp.stop();
+            }
             if let Some(mut srv) = self.receiver_server.take() {
                 srv.shutdown();
             }
             self.banner = None;
             return;
         }
+        let mut companion_fallback_err: Option<String> = None;
+        if let Some(bin) = find_companion_binary() {
+            self._receiver_poll_task = None;
+            if let Some(mut srv) = self.receiver_server.take() {
+                srv.shutdown();
+            }
+            if let Some(mut old) = self.companion_receiver.take() {
+                old.stop();
+            }
+            match CompanionReceiver::start(
+                &bin,
+                "RenkuOS",
+                next,
+                Some(self.receiver.pin_code.as_str()),
+            ) {
+                Ok(comp) => {
+                    self.companion_receiver = Some(comp);
+                    self.banner = None;
+                    return;
+                }
+                Err(err) => {
+                    companion_fallback_err = Some(err);
+                }
+            }
+        }
         if let Some(srv) = &self.receiver_server {
             srv.set_mode(next);
             srv.set_pin(Some(self.receiver.pin_code.clone()));
-            self.banner = None;
+            if let Some(err) = companion_fallback_err {
+                self.set_banner(err, true);
+            } else {
+                self.banner = None;
+            }
             return;
         }
         let started = ReceiverServer::start(7000, next, "RenkuOS".into())
@@ -300,7 +359,11 @@ impl CastView {
             Ok(srv) => {
                 srv.set_pin(Some(self.receiver.pin_code.clone()));
                 self.receiver_server = Some(srv);
-                self.banner = None;
+                if let Some(err) = companion_fallback_err {
+                    self.set_banner(err, true);
+                } else {
+                    self.banner = None;
+                }
                 self._receiver_poll_task = Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
@@ -427,7 +490,48 @@ impl CastView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
+        let key = event.keystroke.key.as_str();
+        if self.pin_prompt_device.is_some() && self.active_tab == CastTab::Sender {
+            if key == "escape" {
+                self.pin_prompt_device = None;
+                self.pin_input.clear();
+                cx.notify();
+                return;
+            }
+            if self.connecting_ip.is_some() {
+                return;
+            }
+            let mods = &event.keystroke.modifiers;
+            if mods.control || mods.platform || mods.alt {
+                return;
+            }
+            if key == "backspace" {
+                self.pin_input.pop();
+                cx.notify();
+                return;
+            }
+            if key == "enter" && self.pin_input.len() == 4 {
+                if let Some(dev) = self.pin_prompt_device.clone() {
+                    let pin = self.pin_input.clone();
+                    self.start_connect_with_pin(dev, Some(pin), cx);
+                }
+                return;
+            }
+            if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) && self.pin_input.len() < 4
+            {
+                self.pin_input.push_str(key);
+                if self.pin_input.len() == 4
+                    && let Some(dev) = self.pin_prompt_device.clone()
+                {
+                    let pin = self.pin_input.clone();
+                    self.start_connect_with_pin(dev, Some(pin), cx);
+                    return;
+                }
+                cx.notify();
+                return;
+            }
+        }
+        match key {
             "escape" => {
                 if self.sender_session.is_some() || self.connecting_ip.is_some() {
                     self.disconnect_active_session_async(cx);
@@ -1027,11 +1131,78 @@ impl CastView {
                     .min_h(px(0.0))
                     .w_full()
                     .flex()
-                    .items_start()
+                    .flex_col()
                     .gap(px(8.0))
-                    .on_scroll(cx.listener(Self::on_scroll))
-                    .child(list_col)
-                    .children(scrollbar_el)
+                    .children(self.pin_prompt_device.clone().map(|dev| {
+                        let pin_display = format!(
+                            "{}{}",
+                            self.pin_input,
+                            "•".repeat(4usize.saturating_sub(self.pin_input.len()))
+                        );
+                        let can_pair = self.pin_input.len() == 4;
+                        let pin_val = self.pin_input.clone();
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.card))
+                            .border_1()
+                            .border_color(rgb(pal.accent))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(format!("PIN ({}):", dev.name))
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(pal.surface))
+                                            .text_sm()
+                                            .child(pin_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-submit-pin")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(if can_pair { pal.accent } else { pal.surface }))
+                                    .text_color(rgb(if can_pair { 0xFFFFFF } else { pal.muted }))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.connecting_ip.is_none() && pin_val.len() == 4 {
+                                            this.start_connect_with_pin(
+                                                dev.clone(),
+                                                Some(pin_val.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(self.tr("Pair")),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .on_scroll(cx.listener(Self::on_scroll))
+                            .child(list_col)
+                            .children(scrollbar_el),
+                    )
                     .into_any_element()
             })
     }
@@ -1277,6 +1448,9 @@ impl CastView {
 impl Drop for CastView {
     fn drop(&mut self) {
         self.disconnect_active_session_sync();
+        if let Some(mut comp) = self.companion_receiver.take() {
+            comp.stop();
+        }
     }
 }
 
@@ -1309,6 +1483,7 @@ fn decode_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 
 fn open_real_cast_session(
     dev: &DiscoveredDevice,
+    pin: Option<&str>,
 ) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
     match dev.protocol {
         CastProtocol::GoogleCast => {
@@ -1344,7 +1519,7 @@ fn open_real_cast_session(
             Ok((tx, worker, "Google Cast".into()))
         }
         CastProtocol::AirPlay | CastProtocol::RaopAudio => {
-            let mut client = AirPlayClient::connect_hap_transient(dev.ip, dev.port, None)?;
+            let mut client = AirPlayClient::connect_hap_transient(dev.ip, dev.port, pin)?;
             let _ = client.send_options();
             let first_jpg = encode_screen_jpeg(1280, 720, 75)?;
             let photo_ok = client

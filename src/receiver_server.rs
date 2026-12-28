@@ -14,8 +14,9 @@
 
 use crate::airplay::{MAX_RTSP_HEADER_BYTES, RtspRequest, constant_time_eq};
 use crate::hap::{
-    HAP_BLOCK_MAX, HAP_FLAG_TRANSIENT, HapCipher, SrpServerSession, TLV_ERROR, TLV_FLAGS,
-    TLV_PROOF, TLV_PUBLIC_KEY, TLV_SALT, TLV_STATE, tlv8_decode, tlv8_encode, tlv8_find,
+    HAP_BLOCK_MAX, HAP_FLAG_TRANSIENT, HapCipher, PairVerifyServer, SrpServerSession,
+    TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_FLAGS, TLV_PROOF, TLV_PUBLIC_KEY, TLV_SALT, TLV_STATE,
+    csprng_bytes, ed25519_public_key, tlv8_decode, tlv8_encode, tlv8_find,
 };
 use crate::mdns::{
     MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement,
@@ -100,6 +101,7 @@ struct SharedConfig {
     required_pin: Option<String>,
     device_name: String,
     lan_ip: Ipv4Addr,
+    ed25519_seed: [u8; 32],
     lockout: PinLockout,
 }
 
@@ -125,6 +127,7 @@ impl ReceiverServer {
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
+        let ed25519_seed = csprng_bytes::<32>()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
@@ -201,6 +204,7 @@ impl ReceiverServer {
                             required_pin: required_pin.clone(),
                             device_name: device_name.clone(),
                             lan_ip: detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST),
+                            ed25519_seed,
                             lockout: lockout.clone(),
                         };
                         let stop_c = Arc::clone(&stop_bg);
@@ -320,6 +324,7 @@ fn handle_connection(
     let mut enc_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut cipher: Option<HapCipher> = None;
     let mut pending_srp: Option<SrpServerSession> = None;
+    let mut pending_pv: Option<PairVerifyServer> = None;
     let mut last_activity = Instant::now();
 
     while !stop.load(Ordering::Acquire) && last_activity.elapsed() < IDLE_CONN_TIMEOUT {
@@ -360,14 +365,15 @@ fn handle_connection(
         let uri_path = req.uri.split('?').next().unwrap_or(req.uri.as_str());
         match (req.method.as_str(), uri_path) {
             ("GET", "/info") => {
-                let plist = build_airplay_info_plist(&cfg.device_name, cfg.lan_ip);
+                let pk = ed25519_public_key(&cfg.ed25519_seed);
+                let plist_bytes = build_airplay_info_bplist(&cfg.device_name, cfg.lan_ip, &pk);
                 if write_response(
                     &mut stream,
                     &mut cipher,
                     &format!("{proto_ver} 200 OK"),
                     cseq,
-                    &[("Content-Type", "text/x-apple-plist+xml")],
-                    plist.as_bytes(),
+                    &[("Content-Type", "application/x-apple-binary-plist")],
+                    &plist_bytes,
                 )
                 .is_err()
                 {
@@ -375,14 +381,14 @@ fn handle_connection(
                 }
             }
             ("GET", "/playback-info") => {
-                let plist = build_playback_info_plist();
+                let plist_bytes = build_playback_info_bplist();
                 if write_response(
                     &mut stream,
                     &mut cipher,
                     &format!("{proto_ver} 200 OK"),
                     cseq,
-                    &[("Content-Type", "text/x-apple-plist+xml")],
-                    plist.as_bytes(),
+                    &[("Content-Type", "application/x-apple-binary-plist")],
+                    &plist_bytes,
                 )
                 .is_err()
                 {
@@ -480,6 +486,64 @@ fn handle_connection(
                 }
                 if let Some(c) = new_cipher {
                     cfg.lockout.record_success();
+                    cipher = Some(c);
+                }
+            }
+            ("POST", "/pair-verify") => {
+                // Only allow unauthenticated /pair-verify in CurrentNetwork mode
+                // when not locked out; AskFirst mode requires PIN-verified /pair-setup.
+                if cipher.is_some() || cfg.mode == ReceiverMode::AskFirst {
+                    let err_m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_ERROR, &[0x02])]);
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 200 OK"),
+                        cseq,
+                        &[("Content-Type", "application/octet-stream")],
+                        &err_m4,
+                    );
+                    break;
+                }
+                if cfg.lockout.is_locked() {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 429 Too Many Requests"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    break;
+                }
+                let Some((resp_body, new_cipher, auth_failed)) =
+                    handle_pair_verify(&body, &cfg, &mut pending_pv)
+                else {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 400 Bad Request"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    break;
+                };
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[("Content-Type", "application/octet-stream")],
+                    &resp_body,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                if auth_failed {
+                    break;
+                }
+                if let Some(c) = new_cipher {
                     cipher = Some(c);
                 }
             }
@@ -712,6 +776,37 @@ fn handle_pair_setup(
     }
 }
 
+fn handle_pair_verify(
+    body: &[u8],
+    cfg: &SharedConfig,
+    pending_pv: &mut Option<PairVerifyServer>,
+) -> Option<(Vec<u8>, Option<HapCipher>, bool)> {
+    let tlvs = tlv8_decode(body).ok()?;
+    let state = tlv8_find(&tlvs, TLV_STATE).and_then(|s| s.first().copied())?;
+    let [a, b, c, d] = cfg.lan_ip.octets();
+    let server_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+    match state {
+        1 => {
+            let client_pub = tlv8_find(&tlvs, TLV_PUBLIC_KEY)?;
+            let (pv, m2) = PairVerifyServer::start(&server_id, &cfg.ed25519_seed, client_pub).ok()?;
+            *pending_pv = Some(pv);
+            Some((m2, None, false))
+        }
+        3 => {
+            let pv = pending_pv.take()?;
+            let enc = tlv8_find(&tlvs, TLV_ENCRYPTED_DATA)?;
+            match pv.finish(enc) {
+                Ok((m4, cipher)) => Some((m4, Some(cipher), false)),
+                Err(_) => {
+                    let err_m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_ERROR, &[0x02])]);
+                    Some((err_m4, None, true))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 fn write_response(
     stream: &mut TcpStream,
     cipher: &mut Option<HapCipher>,
@@ -885,66 +980,43 @@ fn read_next_request(
     Ok(Some((req, body)))
 }
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if !c.is_control() => out.push(c),
-            _ => {}
-        }
-    }
+pub fn build_airplay_info_bplist(device_name: &str, ip: Ipv4Addr, pk: &[u8; 32]) -> Vec<u8> {
+    let [a, b, c, d] = ip.octets();
+    let device_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+    let mut display = plist::Dictionary::new();
+    display.insert("height".into(), plist::Value::Integer(1080.into()));
+    display.insert("width".into(), plist::Value::Integer(1920.into()));
+    display.insert("refreshRate".into(), plist::Value::Real(60.0));
+    display.insert("overscanned".into(), plist::Value::Boolean(false));
+
+    let mut root = plist::Dictionary::new();
+    root.insert("deviceID".into(), plist::Value::String(device_id));
+    root.insert("features".into(), plist::Value::Integer(130_367_356_919u64.into()));
+    root.insert("model".into(), plist::Value::String("MacBookPro18,1".into()));
+    root.insert("name".into(), plist::Value::String(device_name.to_string()));
+    root.insert("sourceVersion".into(), plist::Value::String("220.68".into()));
+    root.insert("statusFlags".into(), plist::Value::Integer(4.into()));
+    root.insert("vv".into(), plist::Value::Integer(2.into()));
+    root.insert("pk".into(), plist::Value::Data(pk.to_vec()));
+    root.insert(
+        "displays".into(),
+        plist::Value::Array(vec![plist::Value::Dictionary(display)]),
+    );
+
+    let mut out = Vec::with_capacity(512);
+    let _ = plist::Value::Dictionary(root).to_writer_binary(&mut out);
     out
 }
 
-pub fn build_airplay_info_plist(device_name: &str, ip: Ipv4Addr) -> String {
-    let [a, b, c, d] = ip.octets();
-    let device_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
-    let safe_name = xml_escape(device_name);
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>deviceID</key><string>{device_id}</string>
-  <key>features</key><integer>130367356919</integer>
-  <key>model</key><string>MacBookPro18,1</string>
-  <key>name</key><string>{safe_name}</string>
-  <key>sourceVersion</key><string>220.68</string>
-  <key>statusFlags</key><integer>4</integer>
-  <key>vv</key><integer>2</integer>
-  <key>displays</key>
-  <array>
-    <dict>
-      <key>height</key><integer>1080</integer>
-      <key>width</key><integer>1920</integer>
-      <key>refreshRate</key><real>60.0</real>
-      <key>overscanned</key><false/>
-    </dict>
-  </array>
-</dict>
-</plist>
-"#
-    )
-}
-
-fn build_playback_info_plist() -> String {
-    r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>readyToPlay</key><true/>
-  <key>rate</key><real>1.0</real>
-  <key>duration</key><real>0.0</real>
-  <key>position</key><real>0.0</real>
-</dict>
-</plist>
-"#
-    .to_string()
+fn build_playback_info_bplist() -> Vec<u8> {
+    let mut root = plist::Dictionary::new();
+    root.insert("readyToPlay".into(), plist::Value::Boolean(true));
+    root.insert("rate".into(), plist::Value::Real(1.0));
+    root.insert("duration".into(), plist::Value::Real(0.0));
+    root.insert("position".into(), plist::Value::Real(0.0));
+    let mut out = Vec::with_capacity(128);
+    let _ = plist::Value::Dictionary(root).to_writer_binary(&mut out);
+    out
 }
 
 fn detect_lan_ipv4() -> Option<Ipv4Addr> {
@@ -1126,12 +1198,16 @@ mod tests {
                 .unwrap();
         let port = srv.port;
 
-        // 1. GET /info returns valid Apple XML plist with MacBookPro18,1
+        // 1. GET /info returns valid Apple binary plist (bplist00) with MacBookPro18,1
         let info = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port).unwrap();
         assert_eq!(info.status_code, 200);
-        let plist = String::from_utf8_lossy(&info.body);
-        assert!(plist.contains("<plist"), "plist={plist}");
-        assert!(plist.contains("MacBookPro18,1"), "plist={plist}");
+        assert!(info.body.starts_with(b"bplist00"), "expected binary plist");
+        let parsed: plist::Value = plist::from_bytes(&info.body).unwrap();
+        let dict = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("model").and_then(|v| v.as_string()),
+            Some("MacBookPro18,1")
+        );
 
         // 2. Full HAP Transient Pairing (M1-M4 SRP-6a + ChaCha20-Poly1305)
         let mut client =

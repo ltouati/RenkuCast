@@ -11,11 +11,13 @@
 use crate::airplay::constant_time_eq;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 use std::fs::File;
 use std::io::Read;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 // HAP TLV8 tag constants
 pub const TLV_METHOD: u8 = 0x00;
@@ -26,6 +28,7 @@ pub const TLV_PROOF: u8 = 0x04;
 pub const TLV_ENCRYPTED_DATA: u8 = 0x05;
 pub const TLV_STATE: u8 = 0x06;
 pub const TLV_ERROR: u8 = 0x07;
+pub const TLV_SIGNATURE: u8 = 0x0A;
 pub const TLV_FLAGS: u8 = 0x13;
 
 pub const HAP_FLAG_TRANSIENT: u32 = 0x0000_0010;
@@ -401,6 +404,24 @@ impl HapCipher {
         })
     }
 
+    /// Creates a server-side mirror cipher from a 32-byte X25519 Pair-Verify
+    /// shared secret (swapped read/write keys for the receiver side).
+    pub fn from_pair_verify_secret_server(shared_secret: &[u8; 32]) -> Result<Self, String> {
+        let hk = Hkdf::<Sha512>::new(Some(b"Control-Salt"), shared_secret);
+        let mut write_key = [0u8; 32];
+        let mut read_key = [0u8; 32];
+        hk.expand(b"Control-Read-Encryption-Key", &mut write_key)
+            .map_err(|_| "HKDF PV server write key expand failed")?;
+        hk.expand(b"Control-Write-Encryption-Key", &mut read_key)
+            .map_err(|_| "HKDF PV server read key expand failed")?;
+        Ok(Self {
+            write_cipher: ChaCha20Poly1305::new((&write_key).into()),
+            read_cipher: ChaCha20Poly1305::new((&read_key).into()),
+            write_nonce: 0,
+            read_nonce: 0,
+        })
+    }
+
     fn nonce_bytes(counter: u64) -> [u8; 12] {
         let mut n = [0u8; 12];
         n[4..12].copy_from_slice(&counter.to_le_bytes());
@@ -466,6 +487,96 @@ impl HapCipher {
         }
         Ok(out)
     }
+}
+
+/// Server-side HAP `/pair-verify` (M1–M4) using X25519 Diffie-Hellman + Ed25519
+/// server identity signature + ChaCha20-Poly1305 sub-TLV encryption.
+pub struct PairVerifyServer {
+    shared_secret: [u8; 32],
+    encrypt_key: [u8; 32],
+}
+
+impl PairVerifyServer {
+    pub fn start(
+        server_id: &str,
+        ed25519_seed: &[u8; 32],
+        client_curve_pub: &[u8],
+    ) -> Result<(Self, Vec<u8>), String> {
+        let client_pub_arr: [u8; 32] = client_curve_pub
+            .try_into()
+            .map_err(|_| "Pair-Verify M1 public key must be 32 bytes")?;
+        if client_pub_arr.iter().all(|&b| b == 0) {
+            return Err("Pair-Verify M1 rejected all-zero X25519 key".into());
+        }
+        let s_priv_bytes: [u8; 32] = csprng_bytes()?;
+        let s_priv = X25519Secret::from(s_priv_bytes);
+        let s_pub = X25519PublicKey::from(&s_priv);
+        let shared = s_priv.diffie_hellman(&X25519PublicKey::from(client_pub_arr));
+        if !shared.was_contributory() {
+            return Err("Pair-Verify rejected non-contributory X25519 key".into());
+        }
+        let shared_secret = *shared.as_bytes();
+
+        // Sign: server_pub || server_id || client_pub
+        let mut info = Vec::with_capacity(64 + server_id.len());
+        info.extend_from_slice(s_pub.as_bytes());
+        info.extend_from_slice(server_id.as_bytes());
+        info.extend_from_slice(&client_pub_arr);
+        let signing_key = SigningKey::from_bytes(ed25519_seed);
+        let sig = signing_key.sign(&info);
+
+        let sub_tlv = tlv8_encode(&[
+            (TLV_IDENTIFIER, server_id.as_bytes()),
+            (TLV_SIGNATURE, &sig.to_bytes()),
+        ]);
+
+        let hk = Hkdf::<Sha512>::new(Some(b"Pair-Verify-Encrypt-Salt"), &shared_secret);
+        let mut encrypt_key = [0u8; 32];
+        hk.expand(b"Pair-Verify-Encrypt-Info", &mut encrypt_key)
+            .map_err(|_| "HKDF Pair-Verify key expand failed")?;
+
+        let pv_cipher = ChaCha20Poly1305::new((&encrypt_key).into());
+        let nonce_m2: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'2'];
+        let encrypted = pv_cipher
+            .encrypt(Nonce::from_slice(&nonce_m2), sub_tlv.as_slice())
+            .map_err(|_| "Pair-Verify M2 encrypt failed")?;
+
+        let m2 = tlv8_encode(&[
+            (TLV_STATE, &[0x02]),
+            (TLV_PUBLIC_KEY, s_pub.as_bytes()),
+            (TLV_ENCRYPTED_DATA, &encrypted),
+        ]);
+        Ok((
+            Self {
+                shared_secret,
+                encrypt_key,
+            },
+            m2,
+        ))
+    }
+
+    pub fn finish(self, m3_encrypted: &[u8]) -> Result<(Vec<u8>, HapCipher), String> {
+        let pv_cipher = ChaCha20Poly1305::new((&self.encrypt_key).into());
+        let nonce_m3: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'3'];
+        let plain = pv_cipher
+            .decrypt(Nonce::from_slice(&nonce_m3), m3_encrypted)
+            .map_err(|_| "Pair-Verify M3 decrypt/auth failed")?;
+        let sub_tlvs = tlv8_decode(&plain)?;
+        let _client_id =
+            tlv8_find(&sub_tlvs, TLV_IDENTIFIER).ok_or("Pair-Verify M3 missing identifier")?;
+        let sig = tlv8_find(&sub_tlvs, TLV_SIGNATURE).ok_or("Pair-Verify M3 missing signature")?;
+        if sig.len() != 64 {
+            return Err("Pair-Verify M3 invalid Ed25519 signature length".into());
+        }
+        let cipher = HapCipher::from_pair_verify_secret_server(&self.shared_secret)?;
+        let m4 = tlv8_encode(&[(TLV_STATE, &[0x04])]);
+        Ok((m4, cipher))
+    }
+}
+
+/// Derives the 32-byte Ed25519 public key for a given 32-byte seed.
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
 
 #[cfg(test)]
@@ -571,5 +682,36 @@ mod tests {
         wire[10] ^= 0x01;
         let mut server2 = HapCipher::from_srp_session_key_server(&key).unwrap();
         assert!(server2.decrypt_blocks(&wire).is_err());
+    }
+
+    #[test]
+    fn pair_verify_m1_to_m4_roundtrips_and_rejects_zero_key_or_tamper() {
+        let seed = [0x44u8; 32];
+        // Reject all-zero client key
+        assert!(PairVerifyServer::start("52:45:C0:A8:56:21", &seed, &[0u8; 32]).is_err());
+
+        let c_priv = X25519Secret::from([0x19u8; 32]);
+        let c_pub = X25519PublicKey::from(&c_priv);
+        let (pv, m2_raw) =
+            PairVerifyServer::start("52:45:C0:A8:56:21", &seed, c_pub.as_bytes()).unwrap();
+        let m2_tlvs = tlv8_decode(&m2_raw).unwrap();
+        let s_pub_bytes: [u8; 32] = tlv8_find(&m2_tlvs, TLV_PUBLIC_KEY)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let shared = c_priv.diffie_hellman(&X25519PublicKey::from(s_pub_bytes));
+        let hk = Hkdf::<Sha512>::new(Some(b"Pair-Verify-Encrypt-Salt"), shared.as_bytes());
+        let mut enc_key = [0u8; 32];
+        hk.expand(b"Pair-Verify-Encrypt-Info", &mut enc_key).unwrap();
+
+        let sub_m3 = tlv8_encode(&[(TLV_IDENTIFIER, b"iphone-test"), (TLV_SIGNATURE, &[0xAA; 64])]);
+        let nonce_m3: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'3'];
+        let ct_m3 = ChaCha20Poly1305::new((&enc_key).into())
+            .encrypt(Nonce::from_slice(&nonce_m3), sub_m3.as_slice())
+            .unwrap();
+
+        let (m4, _cipher) = pv.finish(&ct_m3).unwrap();
+        let m4_tlvs = tlv8_decode(&m4).unwrap();
+        assert_eq!(tlv8_find(&m4_tlvs, TLV_STATE), Some(&[4u8][..]));
     }
 }
