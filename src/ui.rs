@@ -324,9 +324,7 @@ impl CastView {
                             },
                             Err(e) if e.contains("HAP error [03]") => ConnectOutcome::NeedPin {
                                 pending: None,
-                                error_msg: Some(
-                                    "Device is busy — wait a moment and try again.".into(),
-                                ),
+                                error_msg: Some(format_backoff_hint(&e)),
                             },
                             Err(e) => ConnectOutcome::Failed(e),
                         };
@@ -338,15 +336,19 @@ impl CastView {
                             let wrong_pin = err.contains("HAP error [02]")
                                 || err.contains("auth rejected");
                             let backoff = err.contains("HAP error [03]");
-                            if is_airplay && (wrong_pin || backoff) {
-                                // Brief pause so Apple TV clears backoff before starting a fresh M1->M2.
+                            if is_airplay && backoff {
+                                // Never hammer Apple TV during HAP backoff (doing so extends RetryDelay).
+                                ConnectOutcome::NeedPin {
+                                    pending: None,
+                                    error_msg: Some(format_backoff_hint(&err)),
+                                }
+                            } else if is_airplay && wrong_pin {
+                                // Brief pause so receiver clears prior M1 before opening a fresh M1->M2.
                                 thread::sleep(Duration::from_millis(650));
                                 let next_pending =
                                     AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port)
                                         .ok();
-                                let error_msg = if backoff {
-                                    Some("Device is busy — wait a moment and try again.".into())
-                                } else if pin_bg.is_some() {
+                                let error_msg = if pin_bg.is_some() {
                                     Some("Incorrect PIN — please try again.".into())
                                 } else {
                                     None
@@ -1849,6 +1851,21 @@ fn decode_to_render_image(bytes: &[u8]) -> Option<DecodedFrame> {
     })
 }
 
+fn format_backoff_hint(err: &str) -> String {
+    if let Some(rest) = err.split("retry after ").nth(1)
+        && let Some(num_str) = rest.split('s').next()
+        && let Ok(secs) = num_str.trim().parse::<u32>()
+        && secs > 0
+    {
+        if secs >= 60 {
+            let mins = secs.div_ceil(60);
+            return format!("Device is busy — wait ~{mins} min and try again.");
+        }
+        return format!("Device is busy — wait {secs}s and try again.");
+    }
+    "Device is busy — wait a moment and try again.".into()
+}
+
 fn extract_pin_digit(key: &str, key_char: Option<&str>) -> Option<char> {
     if let Some(ch_str) = key_char
         && ch_str.len() == 1
@@ -2045,7 +2062,7 @@ fn open_real_cast_session(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_pin_digit;
+    use super::{extract_pin_digit, format_backoff_hint};
 
     #[test]
     fn extracts_ascii_digits_from_key_char_and_key() {
@@ -2055,5 +2072,21 @@ mod tests {
         assert_eq!(extract_pin_digit("9", None), Some('9'));
         assert_eq!(extract_pin_digit("a", Some("a")), None);
         assert_eq!(extract_pin_digit("enter", None), None);
+    }
+
+    #[test]
+    fn formats_hap_backoff_retry_delay_hints() {
+        assert_eq!(
+            format_backoff_hint("AirPlay M2 returned HAP error [03] (retry after 815s)"),
+            "Device is busy — wait ~14 min and try again."
+        );
+        assert_eq!(
+            format_backoff_hint("AirPlay M2 returned HAP error [03] (retry after 30s)"),
+            "Device is busy — wait 30s and try again."
+        );
+        assert_eq!(
+            format_backoff_hint("AirPlay M2 returned HAP error [03]"),
+            "Device is busy — wait a moment and try again."
+        );
     }
 }

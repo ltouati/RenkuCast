@@ -9,8 +9,8 @@
 use crate::airplay::RtspRequest;
 use crate::hap::{
     HAP_FLAG_TRANSIENT, HapCipher, TLV_ERROR, TLV_FLAGS, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
-    TLV_SALT, TLV_STATE, csprng_bytes, srp_client_step, tlv8_decode, tlv8_encode, tlv8_find,
-    verify_srp_server_proof,
+    TLV_RETRY_DELAY, TLV_SALT, TLV_STATE, csprng_bytes, srp_client_step, tlv8_decode, tlv8_encode,
+    tlv8_find, verify_srp_server_proof,
 };
 use crate::receiver::is_lan_ipv4;
 use std::io::{Read, Write};
@@ -194,6 +194,12 @@ impl AirPlayClient {
 
         let m2_tlv = tlv8_decode(&m2.body)?;
         if let Some(err) = tlv8_find(&m2_tlv, TLV_ERROR) {
+            if let Some(secs) = parse_retry_delay_secs(&m2_tlv) {
+                return Err(format!(
+                    "AirPlay M2 returned HAP error {:02x?} (retry after {secs}s)",
+                    err
+                ));
+            }
             return Err(format!("AirPlay M2 returned HAP error {:02x?}", err));
         }
         let salt = tlv8_find(&m2_tlv, TLV_SALT)
@@ -368,6 +374,16 @@ impl AirPlayClient {
             .write_all(&raw)
             .map_err(|e| format!("{protocol} write failed: {e}"))?;
         read_rtsp_response(&mut self.stream, &mut self.read_buf)
+    }
+}
+
+fn parse_retry_delay_secs(tlv: &[(u8, Vec<u8>)]) -> Option<u32> {
+    let raw = tlv8_find(tlv, TLV_RETRY_DELAY)?;
+    match raw.len() {
+        1 => Some(u32::from(raw[0])),
+        2 => Some(u32::from(u16::from_le_bytes([raw[0], raw[1]]))),
+        4 => Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+        _ => None,
     }
 }
 
@@ -584,5 +600,10 @@ mod tests {
         // Standard open receivers without PIN flags
         assert!(!AirPlayClient::status_flags_require_pin(0x004));
         assert!(!AirPlayClient::status_flags_require_pin(0x044));
+
+        // Parse tvOS kTLVType_RetryDelay (0x08, 2-byte LE 0x032f = 815s)
+        let tlv = tlv8_decode(&[0x07, 0x01, 0x03, 0x08, 0x02, 0x2f, 0x03, 0x06, 0x01, 0x02])
+            .unwrap();
+        assert_eq!(parse_retry_delay_secs(&tlv), Some(815));
     }
 }
