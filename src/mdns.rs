@@ -177,7 +177,7 @@ pub fn encode_airplay_announcement(
         deviceid_kv.as_str(),
         "features=0x5A7FFFF7,0x1E",
         "flags=0x4",
-        "model=AppleTV3,2",
+        "model=MacBookPro18,1",
         "srcvers=220.68",
         "vv=2",
         "pk=b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7",
@@ -225,7 +225,7 @@ pub fn encode_raop_announcement(
         "tp=UDP",
         "vn=65537",
         "vs=220.68",
-        "am=AppleTV3,2",
+        "am=MacBookPro18,1",
         "sf=0x4",
         "vv=2",
     ];
