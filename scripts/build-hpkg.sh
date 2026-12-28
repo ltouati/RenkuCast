@@ -50,16 +50,18 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/data/licenses" \
+  "$STAGE_DIR/data/deskbar/menu/Applications" \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Cast" "$OUT_DIR"
 
-cp "$BINARY" "$STAGE_DIR/apps/RenkuCast"
-chmod 0755 "$STAGE_DIR/apps/RenkuCast"
+cp "$BINARY" "$STAGE_DIR/apps/Cast"
+chmod 0755 "$STAGE_DIR/apps/Cast"
 
-python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/RenkuCast" "$ROOT_DIR/packaging/RenkuCast.rdef"
-python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuCast" \
+python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Cast" "$ROOT_DIR/packaging/RenkuCast.rdef"
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Cast" \
   "application/x-vnd.RenkuOS-Cast" "$ROOT_DIR/packaging/RenkuCast.rdef"
 
-ln -sf "../apps/RenkuCast" "$STAGE_DIR/bin/renku-cast"
+ln -sf "../apps/Cast" "$STAGE_DIR/bin/renku-cast"
+ln -sf "../../../../apps/Cast" "$STAGE_DIR/data/deskbar/menu/Applications/Cast"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Cast/"
@@ -70,8 +72,9 @@ rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
-  "apps/RenkuCast" \
+  "apps/Cast" \
   "bin/renku-cast" \
+  "data/deskbar/menu/Applications/Cast" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-Cast/en.catkeys"; do
   if ! grep -Fxq "$required" <<<"$PKG_PATHS"; then

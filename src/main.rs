@@ -67,7 +67,7 @@ fn main() -> ExitCode {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("RenkuCast".into()),
+                title: Some("Cast".into()),
                 ..Default::default()
             }),
             focus: true,

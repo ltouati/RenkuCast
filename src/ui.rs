@@ -244,12 +244,12 @@ impl Render for CastView {
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().child("RenkuCast"))
+                            .child(div().text_sm().child("Cast"))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
-                                    .child("Pure-Rust AirPlay & Google Cast"),
+                                    .child("AirPlay & Google Cast"),
                             ),
                     ),
             )
@@ -350,7 +350,7 @@ impl Render for CastView {
                     .text_xs()
                     .text_color(rgb(pal.muted))
                     .child(status)
-                    .child("Pure Rust • #![forbid(unsafe_code)]"),
+                    .child("Local Network"),
             )
     }
 }
