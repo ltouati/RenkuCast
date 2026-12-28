@@ -70,10 +70,12 @@ impl ServerCertVerifier for LanCastCertVerifier {
 
 pub struct CastV2Client {
     stream: StreamOwned<ClientConnection, TcpStream>,
+    read_buf: Vec<u8>,
     req_id: u32,
     pub peer_ip: Ipv4Addr,
     pub peer_port: u16,
     pub active_transport_id: Option<String>,
+    pub active_session_id: Option<String>,
     pub active_media_session_id: Option<i64>,
 }
 
@@ -104,10 +106,12 @@ impl CastV2Client {
             .map_err(|e| format!("TLS client init failed: {e}"))?;
         let mut client = Self {
             stream: StreamOwned::new(conn, tcp),
+            read_buf: Vec::with_capacity(4096),
             req_id: 0,
             peer_ip: ip,
             peer_port: port,
             active_transport_id: None,
+            active_session_id: None,
             active_media_session_id: None,
         };
 
@@ -128,7 +132,7 @@ impl CastV2Client {
     }
 
     pub fn get_status(&mut self) -> Result<String, String> {
-        self.req_id += 1;
+        self.req_id = self.req_id.wrapping_add(1);
         let payload = format!(r#"{{"type":"GET_STATUS","requestId":{}}}"#, self.req_id);
         self.send(&CastMessage {
             protocol_version: 0,
@@ -139,10 +143,10 @@ impl CastV2Client {
         })?;
         for _ in 0..6 {
             let msg = self.recv()?;
-            if msg.namespace == NS_RECEIVER && msg.payload_utf8.contains("RECEIVER_STATUS") {
+            if msg.namespace == NS_RECEIVER && json_msg_type(&msg.payload_utf8) == Some("RECEIVER_STATUS") {
                 return Ok(msg.payload_utf8);
             }
-            if msg.namespace == NS_HEARTBEAT && msg.payload_utf8.contains("PING") {
+            if msg.namespace == NS_HEARTBEAT && json_msg_type(&msg.payload_utf8) == Some("PING") {
                 let _ = self.send_pong();
             }
         }
@@ -151,7 +155,7 @@ impl CastV2Client {
 
     /// Launches the Google Default Media Receiver (`CC1AD845`) and returns its `transportId`.
     pub fn launch_default_media_receiver(&mut self) -> Result<String, String> {
-        self.req_id += 1;
+        self.req_id = self.req_id.wrapping_add(1);
         let payload = build_launch_payload(self.req_id, DEFAULT_MEDIA_RECEIVER_APP_ID);
         self.send(&CastMessage {
             protocol_version: 0,
@@ -161,16 +165,18 @@ impl CastV2Client {
             payload_utf8: payload,
         })?;
 
-        for _ in 0..10 {
+        for _ in 0..12 {
             let msg = self.recv()?;
-            if msg.namespace == NS_HEARTBEAT && msg.payload_utf8.contains("PING") {
+            if msg.namespace == NS_HEARTBEAT && json_msg_type(&msg.payload_utf8) == Some("PING") {
                 let _ = self.send_pong();
                 continue;
             }
             if msg.namespace == NS_RECEIVER
-                && let Some(tid) = extract_transport_id(&msg.payload_utf8)
+                && let Some((tid, sid)) =
+                    extract_app_session(&msg.payload_utf8, DEFAULT_MEDIA_RECEIVER_APP_ID)
             {
                 self.active_transport_id = Some(tid.clone());
+                self.active_session_id = sid;
                 self.send(&CastMessage::connect(SENDER_ID, &tid))?;
                 return Ok(tid);
             }
@@ -195,7 +201,7 @@ impl CastV2Client {
             Some(t) => t,
             None => self.launch_default_media_receiver()?,
         };
-        self.req_id += 1;
+        self.req_id = self.req_id.wrapping_add(1);
         let payload = build_load_payload(self.req_id, content_url, content_type, title);
         self.send(&CastMessage {
             protocol_version: 0,
@@ -206,8 +212,38 @@ impl CastV2Client {
         })
     }
 
+    /// Loads media on the Default Media Receiver and waits for `MEDIA_STATUS`
+    /// (or surfaces `LOAD_FAILED` / `INVALID_REQUEST` immediately).
+    pub fn load_media_and_confirm(
+        &mut self,
+        content_url: &str,
+        content_type: &str,
+        title: &str,
+    ) -> Result<String, String> {
+        self.load_media(content_url, content_type, title)?;
+        for _ in 0..8 {
+            let msg = self.recv()?;
+            if msg.namespace == NS_HEARTBEAT && json_msg_type(&msg.payload_utf8) == Some("PING") {
+                let _ = self.send_pong();
+                continue;
+            }
+            if msg.namespace == NS_MEDIA {
+                match json_msg_type(&msg.payload_utf8) {
+                    Some("LOAD_FAILED" | "INVALID_REQUEST") => {
+                        return Err(format!("Cast receiver rejected LOAD: {}", msg.payload_utf8));
+                    }
+                    Some("MEDIA_STATUS") => {
+                        return Ok(msg.payload_utf8);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok("LOAD sent".into())
+    }
+
     pub fn set_volume(&mut self, level: f32) -> Result<(), String> {
-        self.req_id += 1;
+        self.req_id = self.req_id.wrapping_add(1);
         let clamped = level.clamp(0.0, 1.0);
         let payload = build_volume_payload(self.req_id, clamped);
         self.send(&CastMessage {
@@ -220,8 +256,16 @@ impl CastV2Client {
     }
 
     pub fn stop_active_app(&mut self) -> Result<(), String> {
-        self.req_id += 1;
-        let payload = format!(r#"{{"type":"STOP","requestId":{}}}"#, self.req_id);
+        self.req_id = self.req_id.wrapping_add(1);
+        let payload = match &self.active_session_id {
+            Some(sid) => serde_json::json!({
+                "type": "STOP",
+                "requestId": self.req_id,
+                "sessionId": sid,
+            })
+            .to_string(),
+            None => format!(r#"{{"type":"STOP","requestId":{}}}"#, self.req_id),
+        };
         self.send(&CastMessage {
             protocol_version: 0,
             source_id: SENDER_ID.into(),
@@ -230,6 +274,7 @@ impl CastV2Client {
             payload_utf8: payload,
         })?;
         self.active_transport_id = None;
+        self.active_session_id = None;
         self.active_media_session_id = None;
         Ok(())
     }
@@ -254,9 +299,11 @@ impl CastV2Client {
             .map_err(|e| format!("CastV2 flush failed: {e}"))
     }
 
-    /// Polls for an incoming heartbeat `PING` with a short timeout and replies
-    /// with `PONG` to keep the CastV2 session alive. Returns `Err` if the peer disconnected.
+    /// Sends a proactive `PING` and polls for incoming heartbeat `PING`/`PONG`
+    /// with a short timeout to keep the CastV2 session alive without risking
+    /// partial-frame desynchronization.
     pub fn keepalive_tick(&mut self) -> Result<(), String> {
+        self.send(&CastMessage::ping(SENDER_ID, RECEIVER_ID))?;
         let _ = self
             .stream
             .get_ref()
@@ -265,7 +312,7 @@ impl CastV2Client {
         let _ = self.stream.get_ref().set_read_timeout(Some(IO_TIMEOUT));
         match res {
             Ok(msg) => {
-                if msg.namespace == NS_HEARTBEAT && msg.payload_utf8.contains("PING") {
+                if msg.namespace == NS_HEARTBEAT && json_msg_type(&msg.payload_utf8) == Some("PING") {
                     self.send_pong()?;
                 }
                 Ok(())
@@ -290,28 +337,44 @@ impl CastV2Client {
     }
 
     fn recv_once(&mut self) -> Result<CastMessage, CastRecvErr> {
-        let mut len_buf = [0u8; 4];
-        if let Err(e) = self.stream.read_exact(&mut len_buf) {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) {
-                return Err(CastRecvErr::WouldBlock);
+        let mut tmp = [0u8; 4096];
+        loop {
+            if self.read_buf.len() >= 4 {
+                let len = u32::from_be_bytes([
+                    self.read_buf[0],
+                    self.read_buf[1],
+                    self.read_buf[2],
+                    self.read_buf[3],
+                ]) as usize;
+                if len == 0 || len > MAX_CAST_FRAME_BYTES {
+                    return Err(CastRecvErr::Other(format!(
+                        "CastV2 frame size {len} out of bounds"
+                    )));
+                }
+                let total = 4 + len;
+                if self.read_buf.len() >= total {
+                    let frame: Vec<u8> = self.read_buf.drain(..total).collect();
+                    return CastMessage::decode_framed(&frame).map_err(CastRecvErr::Other);
+                }
             }
-            return Err(CastRecvErr::Other(format!("CastV2 length read failed: {e}")));
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(CastRecvErr::Other("CastV2 peer closed connection".into()));
+                }
+                Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(CastRecvErr::WouldBlock);
+                }
+                Err(e) => {
+                    return Err(CastRecvErr::Other(format!("CastV2 read failed: {e}")));
+                }
+            }
         }
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_CAST_FRAME_BYTES {
-            return Err(CastRecvErr::Other(format!(
-                "CastV2 frame size {len} out of bounds"
-            )));
-        }
-        let mut framed = vec![0u8; 4 + len];
-        framed[0..4].copy_from_slice(&len_buf);
-        self.stream
-            .read_exact(&mut framed[4..])
-            .map_err(|e| CastRecvErr::Other(format!("CastV2 body read failed: {e}")))?;
-        CastMessage::decode_framed(&framed).map_err(CastRecvErr::Other)
     }
 }
 
@@ -330,6 +393,11 @@ pub fn build_launch_payload(req_id: u32, app_id: &str) -> String {
 }
 
 pub fn build_load_payload(req_id: u32, content_url: &str, content_type: &str, title: &str) -> String {
+    let stream_type = if content_type.starts_with("image/") {
+        "NONE"
+    } else {
+        "BUFFERED"
+    };
     serde_json::json!({
         "type": "LOAD",
         "requestId": req_id,
@@ -337,7 +405,7 @@ pub fn build_load_payload(req_id: u32, content_url: &str, content_type: &str, ti
         "media": {
             "contentId": content_url,
             "contentType": content_type,
-            "streamType": "BUFFERED",
+            "streamType": stream_type,
             "metadata": {
                 "metadataType": 0,
                 "title": title,
@@ -356,14 +424,36 @@ pub fn build_volume_payload(req_id: u32, level: f32) -> String {
     .to_string()
 }
 
+fn json_msg_type(json: &str) -> Option<&str> {
+    let key = "\"type\":\"";
+    let start = json.find(key)? + key.len();
+    let end = json[start..].find('"')? + start;
+    Some(&json[start..end])
+}
+
 pub fn extract_transport_id(receiver_status_json: &str) -> Option<String> {
+    extract_app_session(receiver_status_json, DEFAULT_MEDIA_RECEIVER_APP_ID).map(|(tid, _)| tid)
+}
+
+pub fn extract_app_session(
+    receiver_status_json: &str,
+    expected_app_id: &str,
+) -> Option<(String, Option<String>)> {
     let val: serde_json::Value = serde_json::from_str(receiver_status_json).ok()?;
     let apps = val.get("status")?.get("applications")?.as_array()?;
     for app in apps {
+        if app.get("appId").and_then(|a| a.as_str()) != Some(expected_app_id) {
+            continue;
+        }
         if let Some(tid) = app.get("transportId").and_then(|t| t.as_str())
             && !tid.is_empty()
         {
-            return Some(tid.to_string());
+            let sid = app
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            return Some((tid.to_string(), sid));
         }
     }
     None
@@ -387,6 +477,9 @@ mod tests {
         assert!(launch.contains("CC1AD845"));
         let load = build_load_payload(2, "http://192.168.1.5/v.mp4", "video/mp4", "Demo");
         assert!(load.contains("\"LOAD\""));
+        assert!(load.contains("\"BUFFERED\""));
+        let load_img = build_load_payload(4, "http://192.168.1.5/s.mjpg", "image/jpeg", "Screen");
+        assert!(load_img.contains("\"NONE\""));
         let vol = build_volume_payload(3, 1.5);
         let parsed: serde_json::Value = serde_json::from_str(&vol).unwrap();
         assert_eq!(parsed["volume"]["level"].as_f64().unwrap(), 1.0);

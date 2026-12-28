@@ -12,3 +12,4 @@ pub mod i18n;
 pub mod mdns;
 pub mod receiver;
 pub mod receiver_server;
+pub mod stream_server;

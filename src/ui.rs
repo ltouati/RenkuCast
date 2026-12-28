@@ -15,6 +15,7 @@ use renku_cast::receiver::{
     ActiveSession, ConsentRequest, ReceiverMode, ReceiverState, is_lan_ipv4,
 };
 use renku_cast::receiver_server::{ReceiverEvent, ReceiverServer};
+use renku_cast::stream_server::{ScreenStreamServer, encode_screen_jpeg};
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use std::net::Ipv4Addr;
@@ -45,6 +46,7 @@ pub struct CastView {
     selected_device: Option<usize>,
     sender_session: Option<ActiveSession>,
     session_cmd_tx: Option<mpsc::Sender<SenderCmd>>,
+    session_worker: Option<thread::JoinHandle<()>>,
     receiver: ReceiverState,
     receiver_server: Option<ReceiverServer>,
     _receiver_poll_task: Option<gpui::Task<()>>,
@@ -114,6 +116,7 @@ impl CastView {
             selected_device,
             sender_session: None,
             session_cmd_tx: None,
+            session_worker: None,
             receiver,
             receiver_server: None,
             _receiver_poll_task: None,
@@ -190,15 +193,17 @@ impl CastView {
 
             let _ = this.update(cx, |view, cx| {
                 if view.connect_gen != gen_id {
-                    if let Ok((tx, _)) = result {
+                    if let Ok((tx, handle, _)) = result {
                         let _ = tx.send(SenderCmd::Stop);
+                        let _ = handle.join();
                     }
                     return;
                 }
                 view.connecting = false;
                 match result {
-                    Ok((cmd_tx, detail)) => {
+                    Ok((cmd_tx, worker, detail)) => {
                         view.session_cmd_tx = Some(cmd_tx);
+                        view.session_worker = Some(worker);
                         view.sender_session = Some(ActiveSession {
                             peer_name: dev.name.clone(),
                             peer_ip: dev.ip,
@@ -225,6 +230,9 @@ impl CastView {
         self.connecting = false;
         if let Some(tx) = self.session_cmd_tx.take() {
             let _ = tx.send(SenderCmd::Stop);
+        }
+        if let Some(worker) = self.session_worker.take() {
+            let _ = worker.join();
         }
         self.sender_session = None;
     }
@@ -382,6 +390,16 @@ impl Render for CastView {
         {
             self.toast = None;
         }
+        if let Some(ref w) = self.session_worker
+            && w.is_finished()
+        {
+            if let Some(h) = self.session_worker.take() {
+                let _ = h.join();
+            }
+            self.session_cmd_tx = None;
+            self.sender_session = None;
+            self.set_toast("Cast session ended by receiver");
+        }
         let pal = self.palette();
 
         // Header with Sender / Receiver mode switcher
@@ -428,57 +446,62 @@ impl Render for CastView {
             )
             .child(
                 div()
+                    .p(px(3.0))
+                    .rounded(px(9.0))
+                    .bg(rgb(pal.bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .id("tab-sender")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
+                            .px(px(14.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
                             .text_xs()
                             .text_color(rgb(if self.active_tab == CastTab::Sender {
-                                0xFFFFFF
-                            } else {
                                 pal.text
+                            } else {
+                                pal.muted
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tab = CastTab::Sender;
                                 cx.notify();
                             }))
-                            .child(self.catalog.tr("Cast to Device").to_string())
+                            .child(self.catalog.tr("Send").to_string())
                             .animated("tab-sender-anim", Motion::snappy())
                             .bg(if self.active_tab == CastTab::Sender {
-                                pal.accent
-                            } else {
                                 pal.card
+                            } else {
+                                pal.bg
                             }),
                     )
                     .child(
                         div()
                             .id("tab-receiver")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
+                            .px(px(14.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
                             .text_xs()
                             .text_color(rgb(if self.active_tab == CastTab::Receiver {
-                                0xFFFFFF
-                            } else {
                                 pal.text
+                            } else {
+                                pal.muted
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tab = CastTab::Receiver;
                                 cx.notify();
                             }))
-                            .child(self.catalog.tr("Receiver").to_string())
+                            .child(self.catalog.tr("Receive").to_string())
                             .animated("tab-recv-anim", Motion::snappy())
                             .bg(if self.active_tab == CastTab::Receiver {
-                                pal.accent
-                            } else {
                                 pal.card
+                            } else {
+                                pal.bg
                             }),
                     ),
             );
@@ -617,6 +640,9 @@ impl CastView {
                     .into_any_element()
             } else {
                 div()
+                    .id("device-list-scroll")
+                    .max_h(px(290.0))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -691,7 +717,11 @@ impl CastView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.connect_selected("Mirroring Display", cx);
                             }))
-                            .child("Mirror Screen"),
+                            .child(if self.connecting {
+                                "Connecting…"
+                            } else {
+                                "Mirror Screen"
+                            }),
                     )
                     .child(
                         div()
@@ -1041,13 +1071,21 @@ impl Drop for CastView {
     }
 }
 
-fn open_real_cast_session(dev: &DiscoveredDevice) -> Result<(mpsc::Sender<SenderCmd>, String), String> {
+fn open_real_cast_session(
+    dev: &DiscoveredDevice,
+) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
     match dev.protocol {
         CastProtocol::GoogleCast => {
+            let mut stream_srv = ScreenStreamServer::start(dev.ip, 6)?;
             let mut client = CastV2Client::connect(dev.ip, dev.port)?;
-            let _ = client.get_status();
+            client.launch_default_media_receiver()?;
+            client.load_media_and_confirm(
+                &stream_srv.mjpeg_url,
+                "image/jpeg",
+                "RenkuOS Screen",
+            )?;
             let (tx, rx) = mpsc::channel::<SenderCmd>();
-            thread::spawn(move || {
+            let worker = thread::spawn(move || {
                 loop {
                     match rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(SenderCmd::SetVolume(v)) => {
@@ -1055,34 +1093,68 @@ fn open_real_cast_session(dev: &DiscoveredDevice) -> Result<(mpsc::Sender<Sender
                         }
                         Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             let _ = client.stop_active_app();
+                            stream_srv.shutdown();
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if client.keepalive_tick().is_err() {
+                                stream_srv.shutdown();
                                 break;
                             }
                         }
                     }
                 }
             });
-            Ok((tx, "CastV2 TLS connected".into()))
+            Ok((tx, worker, "Live Screen Stream (CastV2)".into()))
         }
         CastProtocol::AirPlay | CastProtocol::RaopAudio => {
             let mut client = AirPlayClient::connect_hap_transient(dev.ip, dev.port, None)?;
             let _ = client.send_options();
+            let first_jpg = encode_screen_jpeg(1280, 720, 75)?;
+            let photo_ok = client
+                .send_photo(&first_jpg)
+                .map(|r| r.status_code < 400)
+                .unwrap_or(false);
+            let mut fallback_srv = if !photo_ok {
+                let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
+                match client.send_play(&srv.mjpeg_url, 0.0) {
+                    Ok(r) if r.status_code < 400 => Some(srv),
+                    Ok(r) => {
+                        srv.shutdown();
+                        return Err(format!("AirPlay /play rejected: {}", r.status_line));
+                    }
+                    Err(e) => {
+                        srv.shutdown();
+                        return Err(format!("AirPlay /play failed: {e}"));
+                    }
+                }
+            } else {
+                None
+            };
             let (tx, rx) = mpsc::channel::<SenderCmd>();
-            thread::spawn(move || {
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        SenderCmd::SetVolume(_) => {}
-                        SenderCmd::Stop => {
+            let worker = thread::spawn(move || {
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(SenderCmd::SetVolume(_)) => {}
+                        Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             let _ = client.send_stop();
+                            if let Some(mut srv) = fallback_srv.take() {
+                                srv.shutdown();
+                            }
                             break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if photo_ok
+                                && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75)
+                                && client.send_photo(&jpg).is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
             });
-            Ok((tx, "AirPlay 2 HAP encrypted".into()))
+            Ok((tx, worker, "AirPlay 2 Live Mirror".into()))
         }
     }
 }

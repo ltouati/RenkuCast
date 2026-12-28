@@ -1,0 +1,9 @@
+[package]
+name = "renku-screen-grab"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Thin Haiku BScreen::GetBitmap RGB24 screen grabber for RenkuCast"
+
+[build-dependencies]
+cc = "1.2"

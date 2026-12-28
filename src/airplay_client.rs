@@ -176,6 +176,23 @@ impl AirPlayClient {
         )
     }
 
+    /// Pushes a raw JPEG frame to an AirPlay receiver (`PUT /photo`), enabling
+    /// live desktop frame display without FairPlay/H.264 hardware encoding.
+    pub fn send_photo(&mut self, jpeg: &[u8]) -> Result<RtspResponse, String> {
+        if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+            return Err("invalid JPEG payload for AirPlay /photo".into());
+        }
+        self.send_rtsp(
+            "PUT",
+            "/photo",
+            &[
+                ("Content-Type", "image/jpeg"),
+                ("X-Apple-Transition", "None"),
+            ],
+            jpeg,
+        )
+    }
+
     pub fn send_stop(&mut self) -> Result<RtspResponse, String> {
         self.send_rtsp("POST", "/stop", &[], &[])
     }

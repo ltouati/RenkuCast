@@ -13,6 +13,7 @@ use renku_cast::castv2_client::CastV2Client;
 use renku_cast::i18n::{APP_SIGNATURE, Catalog};
 use renku_cast::receiver::ReceiverMode;
 use renku_cast::receiver_server::ReceiverServer;
+use renku_cast::stream_server::ScreenStreamServer;
 use renku_kit::HaikuTheme;
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
@@ -24,6 +25,7 @@ fn print_help() {
     println!("  --receiver                 Open directly on the Receiver tab");
     println!("  --pair-airplay <ip[:port]> Probe & HAP-pair with an AirPlay 2 receiver");
     println!("  --test-castv2 <ip[:port]>  Connect over TLS & query status on Google Cast v2");
+    println!("  --mirror-castv2 <ip[:port]> Launch Default Media Receiver & mirror live screen (8s)");
     println!("  --test-receiver            Run loopback self-test on RenkuCast Receiver");
     println!("  --demo                     Populate sample LAN devices & consent request");
     println!("  --dark / --light           Force Dark or Light theme");
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
     let mut locale_override: Option<String> = None;
     let mut pair_airplay: Option<String> = None;
     let mut test_castv2: Option<String> = None;
+    let mut mirror_castv2: Option<String> = None;
     let mut test_receiver = false;
 
     let mut args = std::env::args().skip(1);
@@ -80,6 +83,13 @@ fn main() -> ExitCode {
                 Some(v) => test_castv2 = Some(v),
                 None => {
                     eprintln!("Error: --test-castv2 requires <ip[:port]>");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--mirror-castv2" => match args.next() {
+                Some(v) => mirror_castv2 = Some(v),
+                None => {
+                    eprintln!("Error: --mirror-castv2 requires <ip[:port]>");
                     return ExitCode::FAILURE;
                 }
             },
@@ -144,6 +154,63 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    if let Some(target) = mirror_castv2 {
+        let (ip, port) = match parse_ip_port(&target, 8009) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut srv = match ScreenStreamServer::start(ip, 6) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[ERROR] Screen stream server failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!("[OK] Screen stream serving at {}", srv.mjpeg_url);
+        let res = match CastV2Client::connect(ip, port) {
+            Ok(mut client) => match client.launch_default_media_receiver() {
+                Ok(tid) => {
+                    println!("[OK] Launched Default Media Receiver (transportId={tid})");
+                    match client.load_media_and_confirm(
+                        &srv.mjpeg_url,
+                        "image/jpeg",
+                        "RenkuOS Screen",
+                    ) {
+                        Ok(status) => {
+                            println!("[OK] LOAD accepted: {status}");
+                            for _ in 0..16 {
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                                if client.keepalive_tick().is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = client.stop_active_app();
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("[ERROR] {e}");
+                            let _ = client.stop_active_app();
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] LAUNCH failed: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(e) => {
+                eprintln!("[ERROR] CastV2 connect failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+        srv.shutdown();
+        return res;
     }
 
     if test_receiver {
