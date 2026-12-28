@@ -21,7 +21,8 @@ use crate::mdns::{
 use crate::receiver::is_lan_ipv4;
 use crate::receiver::ReceiverMode;
 use crate::receiver_server::detect_lan_ipv4;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -39,6 +40,23 @@ const COMPANION_PORT: u16 = 7000;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 1024;
 const FRAME_CHANNEL_CAP: usize = 2;
+
+fn open_companion_log() -> Option<File> {
+    let path = std::env::temp_dir().join("renku-cast-companion.log");
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .ok()
+}
+
+fn log_line(file: &mut Option<File>, msg: &str) {
+    if let Some(f) = file.as_mut() {
+        let _ = writeln!(f, "[renku-cast] {msg}");
+        let _ = f.flush();
+    }
+}
 
 /// Returns the path to an installed `uxplay` companion binary, if present.
 pub fn find_companion_binary() -> Option<PathBuf> {
@@ -94,18 +112,38 @@ impl CompanionReceiver {
             .port();
         let _ = frame_listener.set_nonblocking(true);
 
+        let mut log_file = open_companion_log();
+        log_line(
+            &mut log_file,
+            &format!(
+                "starting uxplay binary={} name={name} lan_ip={lan_ip} mac={mac} port={COMPANION_PORT} frame_port={frame_port} mode={mode:?}",
+                binary.display()
+            ),
+        );
+
         let stop = Arc::new(AtomicBool::new(false));
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(FRAME_CHANNEL_CAP);
         let stop_frames = Arc::clone(&stop);
+        let mut frame_log = log_file.as_ref().and_then(|f| f.try_clone().ok());
         let frame_worker = thread::spawn(move || {
+            let mut frame_count: u64 = 0;
             while !stop_frames.load(Ordering::Acquire) {
                 match frame_listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer)) => {
+                        log_line(&mut frame_log, &format!("frame stream connected from {peer}"));
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                         parse_multipart_jpeg_stream(&mut stream, &stop_frames, |jpg| {
+                            frame_count += 1;
+                            if frame_count <= 5 || frame_count.is_multiple_of(60) {
+                                log_line(
+                                    &mut frame_log,
+                                    &format!("decoded JPEG frame #{frame_count} ({} bytes)", jpg.len()),
+                                );
+                            }
                             let _ = frame_tx.try_send(jpg);
                         });
+                        log_line(&mut frame_log, "frame stream closed");
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(40));
@@ -119,6 +157,17 @@ impl CompanionReceiver {
             "jpegenc quality=75 ! multipartmux boundary=renku ! tcpclientsink host=127.0.0.1 port={frame_port}"
         );
 
+        let child_stdout = log_file
+            .as_ref()
+            .and_then(|f| f.try_clone().ok())
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
+        let child_stderr = log_file
+            .as_ref()
+            .and_then(|f| f.try_clone().ok())
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
+
         let mut cmd = Command::new(binary);
         // `-p` with no argument selects standard AirPlay ports:
         // TCP 7000 (RTSP/AirPlay control), TCP 7100 (mirror video), UDP 6000/6001/7011.
@@ -131,9 +180,10 @@ impl CompanionReceiver {
             .arg(&mac)
             .arg("-vs")
             .arg(&video_sink)
+            .arg("-d")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(child_stdout)
+            .stderr(child_stderr);
         if mode == ReceiverMode::AskFirst {
             if let Some(p) = pin.filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
             {
@@ -145,6 +195,7 @@ impl CompanionReceiver {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                log_line(&mut log_file, &format!("spawn failed: {e}"));
                 stop.store(true, Ordering::Release);
                 let _ = frame_worker.join();
                 return Err(format!("failed to launch companion receiver: {e}"));
@@ -155,6 +206,7 @@ impl CompanionReceiver {
         // so Cast falls back to its built-in pure-Rust receiver.
         thread::sleep(Duration::from_millis(350));
         if let Ok(Some(status)) = child.try_wait() {
+            log_line(&mut log_file, &format!("uxplay exited immediately: {status}"));
             stop.store(true, Ordering::Release);
             let _ = frame_worker.join();
             return Err(format!("companion receiver exited immediately ({status})"));
@@ -163,9 +215,17 @@ impl CompanionReceiver {
         // Probe uxplay's live GET /info binary plist so our mDNS TXT `pk` matches
         // uxplay's Ed25519 public key byte-for-byte (required by iOS Screen Mirroring).
         let live_pk_hex = probe_companion_pk_hex(COMPANION_PORT);
+        log_line(
+            &mut log_file,
+            &format!(
+                "probed pk={}",
+                live_pk_hex.as_deref().unwrap_or("<NONE - probe failed>")
+            ),
+        );
 
         let stop_bg = Arc::clone(&stop);
         let name_owned = name.to_string();
+        let mut mdns_log = log_file.as_ref().and_then(|f| f.try_clone().ok());
         let announcer = thread::spawn(move || {
             let safe_host: String = name_owned
                 .chars()
@@ -186,9 +246,16 @@ impl CompanionReceiver {
                     Ok(s) => (s, true),
                     Err(_) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
                         Ok(s) => (s, false),
-                        Err(_) => return,
+                        Err(_) => {
+                            log_line(&mut mdns_log, "mDNS bind failed completely");
+                            return;
+                        }
                     },
                 };
+            log_line(
+                &mut mdns_log,
+                &format!("mDNS announcer ready ip={ip} port={COMPANION_PORT} on_5353={on_mdns_port}"),
+            );
             let _ = sock.set_nonblocking(true);
             let _ = sock.set_multicast_ttl_v4(255);
             let _ = sock.set_multicast_loop_v4(false);
