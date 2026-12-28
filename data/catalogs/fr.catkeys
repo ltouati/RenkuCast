@@ -29,3 +29,8 @@ Pairing requested — enter PIN shown above	Cast		Jumelage demandé — saisisse
 iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		La recopie d’écran iPhone requiert Apple FairPlay. Diffusez des photos, vidéos ou un écran RenkuOS.
 Enter the 4-digit PIN shown on your TV	Cast		Saisissez le code PIN à 4 chiffres affiché sur votre TV
 Pair	Cast		Jumeler
+Cancel	Cast		Annuler
+Show Window	Cast		Afficher la fenêtre
+Enter AirPlay PIN	Cast		Saisir le code PIN AirPlay
+Incorrect PIN — please try again.	Cast		Code PIN incorrect — veuillez réessayer.
+Device is busy — wait a moment and try again.	Cast		L’appareil est occupé — patientez un instant et réessayez.

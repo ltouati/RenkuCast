@@ -29,3 +29,8 @@ Pairing requested — enter PIN shown above	Cast		Kopplung angefordert — oben 
 iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		iPhone-Bildschirmsynchronisierung erfordert Apple FairPlay. Streamen Sie stattdessen Fotos, Videos oder von RenkuOS.
 Enter the 4-digit PIN shown on your TV	Cast		Geben Sie die 4-stellige PIN auf Ihrem TV ein
 Pair	Cast		Koppeln
+Cancel	Cast		Abbrechen
+Show Window	Cast		Fenster anzeigen
+Enter AirPlay PIN	Cast		AirPlay-PIN eingeben
+Incorrect PIN — please try again.	Cast		Falsche PIN — bitte erneut versuchen.
+Device is busy — wait a moment and try again.	Cast		Gerät ist beschäftigt — bitte kurz warten und erneut versuchen.

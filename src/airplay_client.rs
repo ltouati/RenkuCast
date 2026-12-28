@@ -107,6 +107,33 @@ impl PendingHapPairing {
 }
 
 impl AirPlayClient {
+    /// Returns `true` when AirPlay `GET /info` `statusFlags` advertises an
+    /// on-screen PIN, password, or one-time pairing requirement:
+    /// - `0x0008`: PINRequired
+    /// - `0x0080`: PasswordRequired
+    /// - `0x0200`: OneTimePairingRequired (modern Apple TV / tvOS)
+    pub fn status_flags_require_pin(flags: u64) -> bool {
+        (flags & (0x0008 | 0x0080 | 0x0200)) != 0
+    }
+
+    /// Probes `GET /info` and returns `true` if the target advertises PIN /
+    /// one-time pairing so senders can open the PIN dialog cleanly on the first
+    /// `M1→M2` exchange without triggering Apple TV's `HAP error [03]` backoff.
+    pub fn info_requires_pin(ip: Ipv4Addr, port: u16) -> bool {
+        let Ok(resp) = Self::probe_info(ip, port) else {
+            return false;
+        };
+        if resp.status_code != 200 {
+            return false;
+        }
+        let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&resp.body) else {
+            return false;
+        };
+        dict.get("statusFlags")
+            .and_then(|v| v.as_unsigned_integer())
+            .is_some_and(Self::status_flags_require_pin)
+    }
+
     /// Probes `GET /info RTSP/1.0` on a LAN AirPlay receiver.
     pub fn probe_info(ip: Ipv4Addr, port: u16) -> Result<RtspResponse, String> {
         if !is_lan_ipv4(ip) {
@@ -545,5 +572,17 @@ mod tests {
         let opt = client.send_options().unwrap();
         assert_eq!(opt.status_code, 200);
         srv.shutdown();
+    }
+
+    #[test]
+    fn detects_airplay_pin_requirement_from_status_flags() {
+        // Apple TV Bureau (OneTimePairingRequired = 0x200 in 0x644)
+        assert!(AirPlayClient::status_flags_require_pin(0x644));
+        // PINRequired (0x08) and PasswordRequired (0x80)
+        assert!(AirPlayClient::status_flags_require_pin(0x00C));
+        assert!(AirPlayClient::status_flags_require_pin(0x084));
+        // Standard open receivers without PIN flags
+        assert!(!AirPlayClient::status_flags_require_pin(0x004));
+        assert!(!AirPlayClient::status_flags_require_pin(0x044));
     }
 }
