@@ -8,7 +8,7 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
     Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement,
     Styled, StyledImage, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
-    img, px, rgb, rgba, size,
+    img, px, rgb, size,
 };
 use std::sync::Arc;
 use renku_cast::airplay_client::{AirPlayClient, PendingHapPairing};
@@ -24,6 +24,7 @@ use renku_cast::receiver_server::{ReceiverEvent, ReceiverServer};
 use renku_cast::stream_server::{ScreenStreamServer, encode_screen_jpeg};
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
+use renku_kit::dialog::{DialogAction, DialogSpec, renku_dialog_modal_animated};
 use renku_kit::scrollbar::{ScrollBarState, renku_vertical_scrollbar};
 use std::net::Ipv4Addr;
 use std::sync::mpsc;
@@ -1151,6 +1152,12 @@ impl CastView {
             .items_center()
             .justify_center()
             .gap(px(10.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
             .children(digits.into_iter().enumerate().map(|(i, ch)| {
                 let is_active = !is_pairing && i == active_idx && ch.is_none();
                 let border_col = if has_err {
@@ -1179,140 +1186,54 @@ impl CastView {
                     })
             }));
 
+        let pair_label = if is_pairing {
+            self.tr("Connecting…")
+        } else {
+            self.tr("Pair")
+        };
+        let spec = DialogSpec::new(self.tr("Enter AirPlay PIN"))
+            .subtitle(format!(
+                "{} ({})",
+                self.tr("Enter the 4-digit PIN shown on your TV"),
+                dev.name
+            ))
+            .error(self.pin_error.clone())
+            .width(340.0)
+            .action(DialogAction::standard(self.tr("Cancel")))
+            .action(DialogAction::primary(pair_label).with_enabled(can_pair));
+
+        let view_entity = cx.entity().clone();
         Some(
-            div()
-                .id("pin-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000088))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(20.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
+            renku_dialog_modal_animated(
+                "cast-pin-dialog",
+                &self.theme,
+                &spec,
+                digit_boxes,
+                move |idx, _ev, window, app| {
+                    let dev_cb = dev.clone();
+                    let pin_cb = pin_val.clone();
+                    view_entity.update(app, |this, cx| {
                         window.focus(&this.focus_handle, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .w(px(340.0))
-                        .p(px(20.0))
-                        .rounded(px(12.0))
-                        .bg(rgb(pal.card))
-                        .border_1()
-                        .border_color(rgb(pal.border))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .text_color(rgb(pal.text))
-                                        .child(self.tr("Enter AirPlay PIN")),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.muted))
-                                        .child(format!(
-                                            "{} ({})",
-                                            self.tr("Enter the 4-digit PIN shown on your TV"),
-                                            dev.name
-                                        )),
-                                ),
-                        )
-                        .child(digit_boxes)
-                        .children(self.pin_error.clone().map(|err| {
-                            div()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(rgb(pal.error_bg))
-                                .border_1()
-                                .border_color(rgb(pal.danger))
-                                .text_xs()
-                                .text_color(rgb(pal.danger))
-                                .child(err)
-                        }))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("btn-cancel-pin")
-                                        .px(px(14.0))
-                                        .py(px(6.0))
-                                        .rounded(px(7.0))
-                                        .bg(rgb(pal.surface))
-                                        .border_1()
-                                        .border_color(rgb(pal.border))
-                                        .text_xs()
-                                        .text_color(rgb(pal.text))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.connect_gen = this.connect_gen.wrapping_add(1);
-                                            this.connecting_ip = None;
-                                            this.pin_prompt_device = None;
-                                            this.pin_input.clear();
-                                            this.pin_error = None;
-                                            this.pending_hap = None;
-                                            this.banner = None;
-                                            cx.notify();
-                                        }))
-                                        .child(self.tr("Cancel")),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-submit-pin")
-                                        .px(px(16.0))
-                                        .py(px(6.0))
-                                        .rounded(px(7.0))
-                                        .bg(rgb(if can_pair { pal.accent } else { pal.surface }))
-                                        .border_1()
-                                        .border_color(rgb(if can_pair {
-                                            pal.accent
-                                        } else {
-                                            pal.border
-                                        }))
-                                        .text_xs()
-                                        .text_color(rgb(if can_pair {
-                                            0xFFFFFF
-                                        } else {
-                                            pal.muted
-                                        }))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.connecting_ip.is_none()
-                                                && pin_val.len() == 4
-                                            {
-                                                this.start_connect_with_pin(
-                                                    dev.clone(),
-                                                    Some(pin_val.clone()),
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child(if is_pairing {
-                                            self.tr("Connecting…")
-                                        } else {
-                                            self.tr("Pair")
-                                        }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+                        match idx {
+                            0 => {
+                                this.connect_gen = this.connect_gen.wrapping_add(1);
+                                this.connecting_ip = None;
+                                this.pin_prompt_device = None;
+                                this.pin_input.clear();
+                                this.pin_error = None;
+                                this.pending_hap = None;
+                                this.banner = None;
+                                cx.notify();
+                            }
+                            1 if this.connecting_ip.is_none() && pin_cb.len() == 4 => {
+                                this.start_connect_with_pin(dev_cb, Some(pin_cb), cx);
+                            }
+                            _ => {}
+                        }
+                    });
+                },
+            )
+            .into_any_element(),
         )
     }
 
