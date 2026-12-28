@@ -296,7 +296,7 @@ impl CompanionReceiver {
             let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
             while !stop_bg.load(Ordering::Acquire) {
                 if on_mdns_port {
-                    let mut should_reply = false;
+                    let mut matched_src: Option<Ipv4Addr> = None;
                     for _ in 0..8 {
                         match sock.recv_from(&mut buf) {
                             Ok((n, src)) => {
@@ -304,15 +304,16 @@ impl CompanionReceiver {
                                     && is_lan_ipv4(*v4.ip())
                                     && query_matches_airplay(&buf[..n], &hostname)
                                 {
-                                    should_reply = true;
+                                    matched_src = Some(*v4.ip());
                                 }
                             }
                             Err(_) => break,
                         }
                     }
-                    if should_reply
+                    if let Some(q_ip) = matched_src
                         && last_reply.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
                     {
+                        log_line(&mut mdns_log, &format!("replied to mDNS query from {q_ip}"));
                         last_reply = Some(Instant::now());
                         send_bundle(120);
                         last_sent = Instant::now();
