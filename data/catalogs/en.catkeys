@@ -1,3 +1,27 @@
 1	en	application/x-vnd.RenkuOS-Cast	0
-Cast to Device	Cast		Cast to Device
-Receiver	Cast		Receiver
+Send	Cast		Send
+Receive	Cast		Receive
+Refresh	Cast		Refresh
+Scanning…	Cast		Scanning…
+Nearby Devices	Cast		Nearby Devices
+No devices found	Cast		No devices found
+Check that your TV or speaker is on the same Wi-Fi.	Cast		Check that your TV or speaker is on the same Wi-Fi.
+Scan Again	Cast		Scan Again
+Cast	Cast		Cast
+Connecting…	Cast		Connecting…
+Mirroring screen	Cast		Mirroring screen
+Stop	Cast		Stop
+Stopped casting	Cast		Stopped casting
+Casting ended	Cast		Casting ended
+Device is not on your local Wi-Fi network	Cast		Device is not on your local Wi-Fi network
+Receive on This Screen	Cast		Receive on This Screen
+Allow nearby Apple or Google devices to cast here.	Cast		Allow nearby Apple or Google devices to cast here.
+Off	Cast		Off
+Ask First	Cast		Ask First
+Anyone on Wi-Fi	Cast		Anyone on Wi-Fi
+Pairing PIN	Cast		Pairing PIN
+New PIN	Cast		New PIN
+Incoming Cast Request	Cast		Incoming Cast Request
+Decline	Cast		Decline
+Accept	Cast		Accept
+Waiting for a device to connect…	Cast		Waiting for a device to connect…

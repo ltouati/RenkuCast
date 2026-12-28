@@ -1,3 +1,27 @@
 1	fr	application/x-vnd.RenkuOS-Cast	0
-Cast to Device	Cast		Diffuser vers un appareil
-Receiver	Cast		Récepteur
+Send	Cast		Diffuser
+Receive	Cast		Recevoir
+Refresh	Cast		Actualiser
+Scanning…	Cast		Recherche…
+Nearby Devices	Cast		Appareils à proximité
+No devices found	Cast		Aucun appareil détecté
+Check that your TV or speaker is on the same Wi-Fi.	Cast		Vérifiez que votre TV ou enceinte est sur le même Wi-Fi.
+Scan Again	Cast		Rechercher à nouveau
+Cast	Cast		Diffuser
+Connecting…	Cast		Connexion…
+Mirroring screen	Cast		Recopie d’écran active
+Stop	Cast		Arrêter
+Stopped casting	Cast		Diffusion arrêtée
+Casting ended	Cast		Diffusion terminée
+Device is not on your local Wi-Fi network	Cast		Cet appareil n’est pas sur votre réseau Wi-Fi local
+Receive on This Screen	Cast		Recevoir sur cet écran
+Allow nearby Apple or Google devices to cast here.	Cast		Autoriser les appareils Apple ou Google à proximité à diffuser ici.
+Off	Cast		Désactivé
+Ask First	Cast		Demander
+Anyone on Wi-Fi	Cast		Tout le Wi-Fi
+Pairing PIN	Cast		Code PIN
+New PIN	Cast		Nouveau code
+Incoming Cast Request	Cast		Demande de diffusion
+Decline	Cast		Refuser
+Accept	Cast		Accepter
+Waiting for a device to connect…	Cast		En attente d’un appareil…

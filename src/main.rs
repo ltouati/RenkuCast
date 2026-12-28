@@ -262,7 +262,7 @@ fn main() -> ExitCode {
                 HaikuTheme::light()
             };
         }
-        let bounds = Bounds::centered(None, size(px(820.0), px(580.0)), cx);
+        let bounds = Bounds::centered(None, size(px(460.0), px(440.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {

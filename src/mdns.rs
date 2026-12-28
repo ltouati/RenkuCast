@@ -150,6 +150,93 @@ fn sanitize_display_name(raw: &str) -> String {
         .collect()
 }
 
+/// Converts raw mDNS instance names into clean human-readable labels:
+/// - Strips AirPlay RAOP MAC prefixes (`56E1045EA282@Bureau` -> `Bureau`)
+/// - Strips trailing 16–32 char hex UUID suffixes (`Google-Nest-Hub-662d4d71...` -> `Google Nest Hub`)
+/// - Replaces hyphens with spaces when a UUID suffix was stripped.
+pub fn clean_instance_name(raw: &str) -> String {
+    // Strip RAOP `<HEX_MAC>@<Name>` prefix before truncating
+    let without_mac = match raw.trim().split_once('@') {
+        Some((prefix, rest))
+            if !rest.is_empty()
+                && prefix.len() >= 8
+                && prefix.len() <= 16
+                && prefix.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            rest.trim()
+        }
+        _ => raw.trim(),
+    };
+    // Strip trailing `-<16..36 hex chars>` (e.g. Google Cast UUIDs) before truncating
+    let stripped = if let Some((head, tail)) = without_mac.rsplit_once('-')
+        && tail.len() >= 16
+        && tail.len() <= 36
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+        && !head.is_empty()
+    {
+        head.replace('-', " ")
+    } else {
+        without_mac.to_string()
+    };
+    sanitize_display_name(stripped.trim())
+}
+
+/// Parses DNS TXT record rdata (`<len><key=value>...`) and extracts `fn` (friendly name)
+/// and `md` (model) when present.
+fn parse_txt_friendly_and_model(rdata: &[u8]) -> (Option<String>, Option<String>) {
+    let mut friendly = None;
+    let mut model = None;
+    let mut pos = 0usize;
+    while pos < rdata.len() {
+        let len = usize::from(rdata[pos]);
+        pos += 1;
+        if pos + len > rdata.len() {
+            break;
+        }
+        if let Ok(entry) = std::str::from_utf8(&rdata[pos..pos + len]) {
+            if let Some(v) = entry.strip_prefix("fn=") {
+                let s = sanitize_display_name(v.trim());
+                if !s.is_empty() {
+                    friendly = Some(s);
+                }
+            } else if let Some(v) = entry.strip_prefix("md=") {
+                let s = sanitize_display_name(v.trim());
+                if !s.is_empty() {
+                    model = Some(s);
+                }
+            }
+        }
+        pos += len;
+    }
+    (friendly, model)
+}
+
+/// Deduplicates discovered devices sharing the same LAN IPv4 address and
+/// protocol family (`AirPlay`/`RaopAudio` merge into `AirPlay`, while
+/// `GoogleCast` stays distinct on dual-protocol TVs).
+pub fn deduplicate_devices(devices: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    let family = |p: CastProtocol| match p {
+        CastProtocol::AirPlay | CastProtocol::RaopAudio => 0u8,
+        CastProtocol::GoogleCast => 1u8,
+    };
+    let mut out: Vec<DiscoveredDevice> = Vec::with_capacity(devices.len());
+    for dev in devices {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|d| d.ip == dev.ip && family(d.protocol) == family(dev.protocol))
+        {
+            if existing.protocol == CastProtocol::RaopAudio && dev.protocol == CastProtocol::AirPlay
+            {
+                *existing = dev;
+            }
+        } else {
+            out.push(dev);
+        }
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
+
 /// Perform a bounded non-blocking mDNS multicast discovery burst on `224.0.0.251:5353`
 /// with a strict total deadline and LAN-only IPv4 filtering.
 pub fn discover_lan_devices(total_budget: Duration) -> Vec<DiscoveredDevice> {
@@ -191,7 +278,7 @@ pub fn discover_lan_devices(total_budget: Duration) -> Vec<DiscoveredDevice> {
             Err(_) => break,
         }
     }
-    found
+    deduplicate_devices(found)
 }
 
 fn parse_mdns_response(packet: &[u8], sender_ip: Ipv4Addr) -> Option<DiscoveredDevice> {
@@ -223,6 +310,10 @@ fn parse_mdns_response(packet: &[u8], sender_ip: Ipv4Addr) -> Option<DiscoveredD
         }
     }
 
+    let mut found_ptr: Option<(CastProtocol, String, String)> = None;
+    let mut txt_friendly: Option<String> = None;
+    let mut txt_model: Option<String> = None;
+
     for _ in 0..total_rr {
         let (name, next) = decode_dns_name(packet, pos).ok()?;
         if next + 10 > packet.len() {
@@ -237,43 +328,60 @@ fn parse_mdns_response(packet: &[u8], sender_ip: Ipv4Addr) -> Option<DiscoveredD
         }
         if rtype == 12
             && rdlen > 0
+            && found_ptr.is_none()
             && let Ok((target, ptr_end)) = decode_dns_name(packet, rdata_start)
             && ptr_end <= rdata_end
         {
             let protocol = if name.contains("_googlecast") {
-                CastProtocol::GoogleCast
+                Some(CastProtocol::GoogleCast)
             } else if name.contains("_raop") {
-                CastProtocol::RaopAudio
+                Some(CastProtocol::RaopAudio)
             } else if name.contains("_airplay") {
-                CastProtocol::AirPlay
+                Some(CastProtocol::AirPlay)
             } else {
-                pos = rdata_end;
-                continue;
+                None
             };
-            let friendly = sanitize_display_name(
-                target.split('.').next().unwrap_or("Cast Device"),
-            );
-            let host = sanitize_display_name(&target);
-            let port = match protocol {
-                CastProtocol::GoogleCast => 8009,
-                CastProtocol::AirPlay | CastProtocol::RaopAudio => 7000,
-            };
-            return Some(DiscoveredDevice {
-                name: if friendly.is_empty() {
-                    "Cast Device".into()
-                } else {
-                    friendly
-                },
-                host,
-                ip: sender_ip,
-                port,
-                protocol,
-                model: protocol.label().to_string(),
-            });
+            if let Some(proto) = protocol {
+                let raw_name = target.split('.').next().unwrap_or("Cast Device");
+                let cleaned = clean_instance_name(raw_name);
+                let host = sanitize_display_name(&target);
+                found_ptr = Some((proto, cleaned, host));
+            }
+        } else if rtype == 16 && rdlen > 0 {
+            let matches_target = found_ptr
+                .as_ref()
+                .is_none_or(|(_, _, host)| host.eq_ignore_ascii_case(&name));
+            if matches_target {
+                let (fn_name, md_name) =
+                    parse_txt_friendly_and_model(&packet[rdata_start..rdata_end]);
+                if fn_name.is_some() {
+                    txt_friendly = fn_name;
+                }
+                if md_name.is_some() {
+                    txt_model = md_name;
+                }
+            }
         }
         pos = rdata_end;
     }
-    None
+
+    let (protocol, cleaned, host) = found_ptr?;
+    let port = match protocol {
+        CastProtocol::GoogleCast => 8009,
+        CastProtocol::AirPlay | CastProtocol::RaopAudio => 7000,
+    };
+    let display_name = txt_friendly
+        .or_else(|| (!cleaned.is_empty()).then_some(cleaned))
+        .unwrap_or_else(|| "Cast Device".into());
+    let model = txt_model.unwrap_or_else(|| protocol.label().to_string());
+    Some(DiscoveredDevice {
+        name: display_name,
+        host,
+        ip: sender_ip,
+        port,
+        protocol,
+        model,
+    })
 }
 
 #[cfg(test)]
@@ -300,5 +408,50 @@ mod tests {
     fn encodes_a_announcement() {
         let pkt = encode_a_announcement("renkuos.local", Ipv4Addr::new(192, 168, 1, 50), 120).unwrap();
         assert_eq!(&pkt[pkt.len() - 4..], &[192, 168, 1, 50]);
+    }
+
+    #[test]
+    fn cleans_raw_mdns_instance_names_and_txt_records() {
+        assert_eq!(
+            clean_instance_name("Google-Nest-Hub-662d4d7123fb7cc320b49a520bf66fdd"),
+            "Google Nest Hub"
+        );
+        assert_eq!(clean_instance_name("56E1045EA282@Bureau"), "Bureau");
+        assert_eq!(clean_instance_name("ltouati-mac"), "ltouati-mac");
+
+        // TXT record: fn=Kitchen Display, md=Google Nest Hub Max
+        let mut rdata = Vec::new();
+        for s in ["fn=Kitchen Display", "md=Google Nest Hub Max"] {
+            rdata.push(s.len() as u8);
+            rdata.extend_from_slice(s.as_bytes());
+        }
+        let (fn_name, md_name) = parse_txt_friendly_and_model(&rdata);
+        assert_eq!(fn_name.as_deref(), Some("Kitchen Display"));
+        assert_eq!(md_name.as_deref(), Some("Google Nest Hub Max"));
+    }
+
+    #[test]
+    fn deduplicates_airplay_and_raop_on_same_ip() {
+        let ip = Ipv4Addr::new(192, 168, 86, 47);
+        let raop = DiscoveredDevice {
+            name: "Bureau".into(),
+            host: "56E1045EA282@Bureau._raop._tcp.local".into(),
+            ip,
+            port: 7000,
+            protocol: CastProtocol::RaopAudio,
+            model: "AirPlay Audio".into(),
+        };
+        let airplay = DiscoveredDevice {
+            name: "Bureau".into(),
+            host: "Bureau._airplay._tcp.local".into(),
+            ip,
+            port: 7000,
+            protocol: CastProtocol::AirPlay,
+            model: "AirPlay".into(),
+        };
+        let out = deduplicate_devices(vec![raop, airplay]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].protocol, CastProtocol::AirPlay);
+        assert_eq!(out[0].name, "Bureau");
     }
 }

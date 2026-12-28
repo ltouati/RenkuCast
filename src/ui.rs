@@ -5,7 +5,7 @@
 
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use renku_cast::airplay_client::AirPlayClient;
 use renku_cast::castv2_client::CastV2Client;
@@ -40,7 +40,7 @@ pub struct CastView {
     catalog: Catalog,
     active_tab: CastTab,
     scanning: bool,
-    connecting: bool,
+    connecting_ip: Option<Ipv4Addr>,
     connect_gen: u64,
     devices: Vec<DiscoveredDevice>,
     selected_device: Option<usize>,
@@ -50,7 +50,7 @@ pub struct CastView {
     receiver: ReceiverState,
     receiver_server: Option<ReceiverServer>,
     _receiver_poll_task: Option<gpui::Task<()>>,
-    toast: Option<(String, Instant)>,
+    banner: Option<(String, bool, Instant)>,
 }
 
 impl CastView {
@@ -71,33 +71,25 @@ impl CastView {
         if demo_mode {
             devices = vec![
                 DiscoveredDevice {
-                    name: "Living Room Apple TV 4K".into(),
+                    name: "Living Room Apple TV".into(),
                     host: "Living-Room-Apple-TV._airplay._tcp.local".into(),
                     ip: Ipv4Addr::new(192, 168, 86, 24),
                     port: 7000,
                     protocol: CastProtocol::AirPlay,
-                    model: "AirPlay 2 • 4K HDR".into(),
+                    model: "AirPlay".into(),
                 },
                 DiscoveredDevice {
-                    name: "Studio HomePod mini".into(),
-                    host: "Studio-HomePod._raop._tcp.local".into(),
-                    ip: Ipv4Addr::new(192, 168, 86, 31),
-                    port: 7000,
-                    protocol: CastProtocol::RaopAudio,
-                    model: "AirPlay Audio • Lossless".into(),
-                },
-                DiscoveredDevice {
-                    name: "Office Chromecast Ultra".into(),
-                    host: "Office-Chromecast._googlecast._tcp.local".into(),
+                    name: "Office Nest Hub".into(),
+                    host: "Office-Nest-Hub._googlecast._tcp.local".into(),
                     ip: Ipv4Addr::new(192, 168, 86, 45),
                     port: 8009,
                     protocol: CastProtocol::GoogleCast,
-                    model: "Google Cast v2 • Port 8009".into(),
+                    model: "Google Cast".into(),
                 },
             ];
             receiver.set_mode(ReceiverMode::AskFirst);
             receiver.pending_consent = Some(ConsentRequest {
-                sender_name: "MacBook Pro (LAN)".into(),
+                sender_name: "MacBook Pro".into(),
                 sender_ip: Ipv4Addr::new(192, 168, 86, 19),
                 protocol: CastProtocol::AirPlay,
             });
@@ -110,7 +102,7 @@ impl CastView {
             catalog,
             active_tab: initial_tab,
             scanning: false,
-            connecting: false,
+            connecting_ip: None,
             connect_gen: 0,
             devices,
             selected_device,
@@ -120,7 +112,7 @@ impl CastView {
             receiver,
             receiver_server: None,
             _receiver_poll_task: None,
-            toast: None,
+            banner: None,
         };
         if !demo_mode {
             view.rescan(cx);
@@ -128,8 +120,12 @@ impl CastView {
         view
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+    fn tr(&self, key: &str) -> String {
+        self.catalog.tr(key).to_string()
+    }
+
+    fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.banner = Some((msg.into(), is_error, Instant::now()));
     }
 
     fn rescan(&mut self, cx: &mut Context<Self>) {
@@ -140,7 +136,7 @@ impl CastView {
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
-                .spawn(async { discover_lan_devices(Duration::from_millis(350)) })
+                .spawn(async { discover_lan_devices(Duration::from_millis(450)) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.scanning = false;
@@ -150,38 +146,44 @@ impl CastView {
                         view.selected_device = Some(0);
                     }
                 }
-                view.set_toast(format!("Found {} device(s) on local network", view.devices.len()));
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn connect_selected(&mut self, media_title: &str, cx: &mut Context<Self>) {
-        if self.connecting {
-            return;
-        }
-        let Some(idx) = self.selected_device else {
-            self.set_toast("Select a device first");
-            return;
-        };
+    fn toggle_device_at(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(dev) = self.devices.get(idx).cloned() else {
             return;
         };
-        if !is_lan_ipv4(dev.ip) {
-            self.set_toast("Refused: target device is not on a private LAN");
+        self.selected_device = Some(idx);
+
+        // If already casting to this device, stop cleanly.
+        if self
+            .sender_session
+            .as_ref()
+            .is_some_and(|s| s.peer_ip == dev.ip)
+        {
+            self.disconnect_active_session_async(cx);
+            self.set_banner(self.tr("Stopped casting"), false);
+            cx.notify();
             return;
         }
-        self.disconnect_active_session();
+
+        if self.connecting_ip.is_some() {
+            return;
+        }
+        if !is_lan_ipv4(dev.ip) {
+            self.set_banner(self.tr("Device is not on your local Wi-Fi network"), true);
+            cx.notify();
+            return;
+        }
+
+        self.disconnect_active_session_async(cx);
         self.connect_gen = self.connect_gen.wrapping_add(1);
         let gen_id = self.connect_gen;
-        self.connecting = true;
-        self.set_toast(format!(
-            "Connecting to {} ({})…",
-            dev.name,
-            dev.protocol.label()
-        ));
-        let title = media_title.to_string();
+        self.connecting_ip = Some(dev.ip);
+        self.banner = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -194,12 +196,16 @@ impl CastView {
             let _ = this.update(cx, |view, cx| {
                 if view.connect_gen != gen_id {
                     if let Ok((tx, handle, _)) = result {
-                        let _ = tx.send(SenderCmd::Stop);
-                        let _ = handle.join();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = tx.send(SenderCmd::Stop);
+                                let _ = handle.join();
+                            })
+                            .detach();
                     }
                     return;
                 }
-                view.connecting = false;
+                view.connecting_ip = None;
                 match result {
                     Ok((cmd_tx, worker, detail)) => {
                         view.session_cmd_tx = Some(cmd_tx);
@@ -208,15 +214,15 @@ impl CastView {
                             peer_name: dev.name.clone(),
                             peer_ip: dev.ip,
                             protocol: dev.protocol,
-                            media_title: format!("{title} • {detail}"),
+                            media_title: detail,
                             volume_pct: 80,
                             paused: false,
                             is_receiving: false,
                         });
-                        view.set_toast(format!("Connected to {} — {detail}", dev.name));
+                        view.banner = None;
                     }
                     Err(err) => {
-                        view.set_toast(err);
+                        view.set_banner(err, true);
                     }
                 }
                 cx.notify();
@@ -225,9 +231,29 @@ impl CastView {
         .detach();
     }
 
-    fn disconnect_active_session(&mut self) {
+    fn disconnect_active_session_async(&mut self, cx: &mut Context<Self>) {
         self.connect_gen = self.connect_gen.wrapping_add(1);
-        self.connecting = false;
+        self.connecting_ip = None;
+        let tx = self.session_cmd_tx.take();
+        let worker = self.session_worker.take();
+        self.sender_session = None;
+        if tx.is_some() || worker.is_some() {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(SenderCmd::Stop);
+                    }
+                    if let Some(worker) = worker {
+                        let _ = worker.join();
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn disconnect_active_session_sync(&mut self) {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        self.connecting_ip = None;
         if let Some(tx) = self.session_cmd_tx.take() {
             let _ = tx.send(SenderCmd::Stop);
         }
@@ -244,25 +270,22 @@ impl CastView {
             if let Some(mut srv) = self.receiver_server.take() {
                 srv.shutdown();
             }
-            self.set_toast("Receiver stopped");
+            self.banner = None;
             return;
         }
         if let Some(srv) = &self.receiver_server {
             srv.set_mode(next);
-            self.set_toast(format!(
-                "Receiver listening on port {} ({})",
-                srv.port,
-                next.label()
-            ));
+            srv.set_pin(Some(self.receiver.pin_code.clone()));
+            self.banner = None;
             return;
         }
         let started = ReceiverServer::start(7000, next, "RenkuOS".into())
             .or_else(|_| ReceiverServer::start(0, next, "RenkuOS".into()));
         match started {
             Ok(srv) => {
-                let port = srv.port;
+                srv.set_pin(Some(self.receiver.pin_code.clone()));
                 self.receiver_server = Some(srv);
-                self.set_toast(format!("Receiver active on port {port} ({})", next.label()));
+                self.banner = None;
                 self._receiver_poll_task = Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
@@ -279,14 +302,12 @@ impl CastView {
                                 let changed = !events.is_empty();
                                 for ev in events {
                                     match ev {
-                                        ReceiverEvent::Listening { port } => {
-                                            view.set_toast(format!("Receiver listening on :{port}"));
-                                        }
+                                        ReceiverEvent::Listening { .. } => {}
                                         ReceiverEvent::PlayRequested { peer_ip, url } => {
                                             if view.receiver.mode == ReceiverMode::AskFirst {
                                                 view.receiver.pending_consent =
                                                     Some(ConsentRequest {
-                                                        sender_name: format!("LAN Peer ({peer_ip})"),
+                                                        sender_name: format!("{peer_ip}"),
                                                         sender_ip: peer_ip,
                                                         protocol: CastProtocol::AirPlay,
                                                     });
@@ -302,16 +323,12 @@ impl CastView {
                                                         is_receiving: true,
                                                     });
                                             }
-                                            view.set_toast(format!("Incoming cast from {peer_ip}"));
                                         }
-                                        ReceiverEvent::Stopped { peer_ip } => {
+                                        ReceiverEvent::Stopped { .. } => {
                                             view.receiver.active_session = None;
-                                            view.set_toast(format!("Cast stopped by {peer_ip}"));
                                         }
-                                        ReceiverEvent::Rejected { peer_ip, reason } => {
-                                            view.set_toast(format!(
-                                                "Refused {peer_ip}: {reason}"
-                                            ));
+                                        ReceiverEvent::Rejected { reason, .. } => {
+                                            view.set_banner(reason, true);
                                         }
                                     }
                                 }
@@ -329,15 +346,45 @@ impl CastView {
             }
             Err(err) => {
                 self.receiver.set_mode(ReceiverMode::Off);
-                self.set_toast(format!("Receiver failed to start: {err}"));
+                self.set_banner(err, true);
             }
         }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key.as_str() == "escape" {
-            self.receiver.pending_consent = None;
-            cx.notify();
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if self.sender_session.is_some() || self.connecting_ip.is_some() {
+                    self.disconnect_active_session_async(cx);
+                    self.set_banner(self.tr("Stopped casting"), false);
+                    cx.notify();
+                } else if self.receiver.pending_consent.is_some() {
+                    self.receiver.decline_pending();
+                    cx.notify();
+                }
+            }
+            "up" if self.active_tab == CastTab::Sender && !self.devices.is_empty() => {
+                let next = match self.selected_device {
+                    Some(i) if i > 0 => i - 1,
+                    _ => self.devices.len() - 1,
+                };
+                self.selected_device = Some(next);
+                cx.notify();
+            }
+            "down" if self.active_tab == CastTab::Sender && !self.devices.is_empty() => {
+                let next = match self.selected_device {
+                    Some(i) => (i + 1) % self.devices.len(),
+                    None => 0,
+                };
+                self.selected_device = Some(next);
+                cx.notify();
+            }
+            "enter" if self.active_tab == CastTab::Sender => {
+                if let Some(idx) = self.selected_device {
+                    self.toggle_device_at(idx, cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -353,18 +400,20 @@ impl CastView {
                 accent: 0x3B82F6,
                 green: 0x22C55E,
                 danger: 0xEF4444,
+                error_bg: 0x3A2024,
             }
         } else {
             CastPalette {
-                bg: 0xEEF1F6,
+                bg: 0xF2F3F5,
                 surface: 0xF8F9FB,
                 card: 0xFFFFFF,
-                border: 0xD2D8E2,
+                border: 0xD4D8DF,
                 text: 0x1B1F26,
                 muted: 0x5E6673,
-                accent: 0x2F7CF6,
+                accent: 0x336698,
                 green: 0x1D9A56,
                 danger: 0xDC3545,
+                error_bg: 0xFDECEC,
             }
         }
     }
@@ -381,14 +430,20 @@ struct CastPalette {
     accent: u32,
     green: u32,
     danger: u32,
+    error_bg: u32,
 }
 
 impl Render for CastView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((_, ts)) = &self.toast
-            && ts.elapsed() > Duration::from_secs(4)
-        {
-            self.toast = None;
+        if let Some((_, is_err, ts)) = &self.banner {
+            let ttl = if *is_err {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(3)
+            };
+            if ts.elapsed() > ttl {
+                self.banner = None;
+            }
         }
         if let Some(ref w) = self.session_worker
             && w.is_finished()
@@ -398,15 +453,15 @@ impl Render for CastView {
             }
             self.session_cmd_tx = None;
             self.sender_session = None;
-            self.set_toast("Cast session ended by receiver");
+            self.set_banner(self.tr("Casting ended"), false);
         }
         let pal = self.palette();
 
-        // Header with Sender / Receiver mode switcher
-        let header = div()
+        // Compact single toolbar: [ Send | Receive ] + Refresh (on Send tab)
+        let toolbar = div()
             .w_full()
-            .h(px(52.0))
-            .px(px(16.0))
+            .h(px(48.0))
+            .px(px(14.0))
             .bg(rgb(pal.surface))
             .border_b_1()
             .border_color(rgb(pal.border))
@@ -415,39 +470,8 @@ impl Render for CastView {
             .justify_between()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(pal.accent))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(rgb(0xFFFFFF))
-                            .child("RC"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().child("Cast"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .child("AirPlay & Google Cast"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
                     .p(px(3.0))
-                    .rounded(px(9.0))
+                    .rounded(px(8.0))
                     .bg(rgb(pal.bg))
                     .border_1()
                     .border_color(rgb(pal.border))
@@ -471,7 +495,7 @@ impl Render for CastView {
                                 this.active_tab = CastTab::Sender;
                                 cx.notify();
                             }))
-                            .child(self.catalog.tr("Send").to_string())
+                            .child(self.tr("Send"))
                             .animated("tab-sender-anim", Motion::snappy())
                             .bg(if self.active_tab == CastTab::Sender {
                                 pal.card
@@ -496,7 +520,7 @@ impl Render for CastView {
                                 this.active_tab = CastTab::Receiver;
                                 cx.notify();
                             }))
-                            .child(self.catalog.tr("Receive").to_string())
+                            .child(self.tr("Receive"))
                             .animated("tab-recv-anim", Motion::snappy())
                             .bg(if self.active_tab == CastTab::Receiver {
                                 pal.card
@@ -504,23 +528,48 @@ impl Render for CastView {
                                 pal.bg
                             }),
                     ),
-            );
+            )
+            .children((self.active_tab == CastTab::Sender).then(|| {
+                div()
+                    .id("btn-rescan")
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(pal.card))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(pal.text))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.rescan(cx);
+                        cx.notify();
+                    }))
+                    .child(if self.scanning {
+                        self.tr("Scanning…")
+                    } else {
+                        self.tr("Refresh")
+                    })
+            }));
 
         let body = match self.active_tab {
             CastTab::Sender => self.render_sender(pal, cx).into_any_element(),
             CastTab::Receiver => self.render_receiver(pal, cx).into_any_element(),
         };
 
-        let status = self
-            .toast
-            .as_ref()
-            .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "Local network  •  Receiver: {}",
-                    self.receiver.mode.label()
-                )
-            });
+        let banner_el = self.banner.as_ref().map(|(msg, is_err, _)| {
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(rgb(if *is_err { pal.error_bg } else { pal.card }))
+                .border_1()
+                .border_color(rgb(if *is_err { pal.danger } else { pal.border }))
+                .text_xs()
+                .text_color(rgb(if *is_err { pal.danger } else { pal.text }))
+                .child(msg.clone())
+        });
 
         div()
             .size_full()
@@ -530,23 +579,18 @@ impl Render for CastView {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(header)
-            .child(div().flex_1().w_full().p(px(16.0)).child(body))
+            .child(toolbar)
             .child(
                 div()
+                    .flex_1()
+                    .min_h(px(0.0))
                     .w_full()
-                    .h(px(28.0))
-                    .px(px(14.0))
-                    .bg(rgb(pal.surface))
-                    .border_t_1()
-                    .border_color(rgb(pal.border))
+                    .p(px(14.0))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(status)
-                    .child("Local Network"),
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(body)
+                    .children(banner_el),
             )
     }
 }
@@ -554,48 +598,23 @@ impl Render for CastView {
 impl CastView {
     fn render_sender(&self, pal: CastPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let devices = self.devices.clone();
-        let has_selection = self.selected_device.is_some();
-        let active_session = self.sender_session.clone();
+        let active_ip = self.sender_session.as_ref().map(|s| s.peer_ip);
+        let active_vol = self.sender_session.as_ref().map(|s| s.volume_pct).unwrap_or(80);
+        let connecting_ip = self.connecting_ip;
 
         div()
-            .size_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(8.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(format!("DISCOVERED LAN DEVICES ({})", devices.len())),
-                    )
-                    .child(
-                        div()
-                            .id("btn-rescan")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.card))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .cursor_pointer()
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rescan(cx);
-                                cx.notify();
-                            }))
-                            .child(if self.scanning {
-                                "Scanning…"
-                            } else {
-                                "Scan Network"
-                            }),
-                    ),
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.tr("Nearby Devices")),
             )
-            // Device cards or calm empty state
             .child(if devices.is_empty() {
                 div()
                     .w_full()
@@ -612,20 +631,20 @@ impl CastView {
                         div()
                             .text_sm()
                             .text_color(rgb(pal.text))
-                            .child("No AirPlay or Google Cast devices found"),
+                            .child(self.tr("No devices found")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(pal.muted))
-                            .child("Make sure your TV or speaker is powered on and on the same Wi-Fi network."),
+                            .child(self.tr("Check that your TV or speaker is on the same Wi-Fi.")),
                     )
                     .child(
                         div()
                             .id("btn-empty-scan")
                             .mt(px(4.0))
                             .px(px(14.0))
-                            .py(px(6.0))
+                            .py(px(7.0))
                             .rounded(px(7.0))
                             .bg(rgb(pal.accent))
                             .text_color(rgb(0xFFFFFF))
@@ -635,228 +654,222 @@ impl CastView {
                                 this.rescan(cx);
                                 cx.notify();
                             }))
-                            .child("Scan Again"),
+                            .child(self.tr("Scan Again")),
                     )
                     .into_any_element()
             } else {
                 div()
                     .id("device-list-scroll")
-                    .max_h(px(290.0))
+                    .flex_1()
+                    .min_h(px(0.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .children(devices.into_iter().enumerate().map(|(i, dev)| {
-                        let sel = self.selected_device == Some(i);
-                        let badge_col = match dev.protocol {
-                            CastProtocol::AirPlay => 0x3B82F6,
-                            CastProtocol::RaopAudio => 0x8B5CF6,
-                            CastProtocol::GoogleCast => 0x10B981,
+                        let is_selected = self.selected_device == Some(i);
+                        let is_active = active_ip == Some(dev.ip);
+                        let is_connecting = connecting_ip == Some(dev.ip);
+
+                        let subtitle = if is_active {
+                            self.tr("Mirroring screen")
+                        } else if is_connecting {
+                            self.tr("Connecting…")
+                        } else {
+                            dev.protocol.label().to_string()
                         };
+                        let subtitle_color = if is_active {
+                            pal.green
+                        } else if is_connecting {
+                            pal.accent
+                        } else {
+                            pal.muted
+                        };
+
+                        let border_col = if is_active {
+                            pal.green
+                        } else if is_selected {
+                            pal.accent
+                        } else {
+                            pal.border
+                        };
+
+                        let right_controls = if is_active {
+                            let supports_vol = dev.protocol == CastProtocol::GoogleCast;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(supports_vol.then(|| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("btn-vol-down")
+                                                .px(px(9.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(pal.surface))
+                                                .border_1()
+                                                .border_color(rgb(pal.border))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(sess) = &mut this.sender_session {
+                                                        sess.volume_pct =
+                                                            sess.volume_pct.saturating_sub(10);
+                                                        if let Some(tx) = &this.session_cmd_tx {
+                                                            let _ = tx.send(SenderCmd::SetVolume(
+                                                                sess.volume_pct as f32 / 100.0,
+                                                            ));
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("−"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(format!("{active_vol}%")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-vol-up")
+                                                .px(px(9.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(pal.surface))
+                                                .border_1()
+                                                .border_color(rgb(pal.border))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(sess) = &mut this.sender_session {
+                                                        sess.volume_pct =
+                                                            (sess.volume_pct + 10).min(100);
+                                                        if let Some(tx) = &this.session_cmd_tx {
+                                                            let _ = tx.send(SenderCmd::SetVolume(
+                                                                sess.volume_pct as f32 / 100.0,
+                                                            ));
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("+"),
+                                        )
+                                }))
+                                .child(
+                                    div()
+                                        .id("btn-disconnect")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.danger))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.disconnect_active_session_async(cx);
+                                            this.set_banner(this.tr("Stopped casting"), false);
+                                            cx.notify();
+                                        }))
+                                        .child(self.tr("Stop")),
+                                )
+                                .into_any_element()
+                        } else if is_connecting {
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(pal.surface))
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child(self.tr("Connecting…"))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(if is_selected { pal.accent } else { pal.surface }))
+                                .border_1()
+                                .border_color(rgb(if is_selected {
+                                    pal.accent
+                                } else {
+                                    pal.border
+                                }))
+                                .text_xs()
+                                .text_color(rgb(if is_selected { 0xFFFFFF } else { pal.text }))
+                                .child(self.tr("Cast"))
+                                .into_any_element()
+                        };
+
                         div()
                             .id(SharedString::from(format!("dev-{i}")))
                             .w_full()
-                            .p(px(12.0))
+                            .px(px(14.0))
+                            .py(px(12.0))
                             .rounded(px(10.0))
                             .border_1()
-                            .border_color(rgb(if sel { pal.accent } else { pal.border }))
+                            .border_color(rgb(border_col))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_device = Some(i);
-                                cx.notify();
+                                if !is_active {
+                                    this.toggle_device_at(i, cx);
+                                }
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(3.0))
                                     .child(div().text_sm().child(dev.name))
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(pal.muted))
-                                            .child(format!("{}  •  {}:{}", dev.model, dev.ip, dev.port)),
+                                            .text_color(rgb(subtitle_color))
+                                            .child(subtitle),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgb(badge_col))
-                                    .text_xs()
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child(dev.protocol.label()),
-                            )
+                            .child(right_controls)
                             .animated(SharedString::from(format!("dev-card-{i}")), Motion::snappy())
-                            .bg(if sel { pal.surface } else { pal.card })
+                            .bg(if is_selected || is_active {
+                                pal.card
+                            } else {
+                                pal.surface
+                            })
                     }))
                     .into_any_element()
             })
-            // Action buttons for selected device
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("btn-mirror")
-                            .px(px(14.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(if has_selection { pal.accent } else { pal.surface }))
-                            .text_color(rgb(if has_selection { 0xFFFFFF } else { pal.muted }))
-                            .border_1()
-                            .border_color(rgb(if has_selection { pal.accent } else { pal.border }))
-                            .cursor_pointer()
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_selected("Mirroring Display", cx);
-                            }))
-                            .child(if self.connecting {
-                                "Connecting…"
-                            } else {
-                                "Mirror Screen"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("btn-audio")
-                            .px(px(14.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(if has_selection { pal.card } else { pal.surface }))
-                            .border_1()
-                            .border_color(rgb(pal.border))
-                            .text_color(rgb(if has_selection { pal.text } else { pal.muted }))
-                            .cursor_pointer()
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_selected("Streaming System Audio", cx);
-                            }))
-                            .child("Stream Audio"),
-                    ),
-            )
-            // Active Session Card
-            .children(active_session.map(|sess| {
-                div()
-                    .w_full()
-                    .p(px(14.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(pal.card))
-                    .border_1()
-                    .border_color(rgb(pal.green))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(pal.green))
-                                    .child(format!("ACTIVE • {} ({})", sess.peer_name, sess.peer_ip)),
-                            )
-                            .child(div().text_sm().child(sess.media_title)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("btn-vol-down")
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.surface))
-                                    .border_1()
-                                    .border_color(rgb(pal.border))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(sess) = &mut this.sender_session {
-                                            sess.volume_pct = sess.volume_pct.saturating_sub(10);
-                                            if let Some(tx) = &this.session_cmd_tx {
-                                                let _ = tx.send(SenderCmd::SetVolume(
-                                                    sess.volume_pct as f32 / 100.0,
-                                                ));
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child("Vol −"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-vol-up")
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.surface))
-                                    .border_1()
-                                    .border_color(rgb(pal.border))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(sess) = &mut this.sender_session {
-                                            sess.volume_pct = (sess.volume_pct + 10).min(100);
-                                            if let Some(tx) = &this.session_cmd_tx {
-                                                let _ = tx.send(SenderCmd::SetVolume(
-                                                    sess.volume_pct as f32 / 100.0,
-                                                ));
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child("Vol +"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-disconnect")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.danger))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.disconnect_active_session();
-                                        this.set_toast("Disconnected cast session");
-                                        cx.notify();
-                                    }))
-                                    .child("Disconnect"),
-                            ),
-                    )
-                    .animated("active-session-card", Motion::ease_out(ms(160)))
-                    .transition(true, Transition::opacity_from(0.5))
-            }))
     }
 
     fn render_receiver(&self, pal: CastPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let modes = [
-            ReceiverMode::Off,
-            ReceiverMode::AskFirst,
-            ReceiverMode::CurrentNetwork,
+            (ReceiverMode::Off, self.tr("Off")),
+            (ReceiverMode::AskFirst, self.tr("Ask First")),
+            (ReceiverMode::CurrentNetwork, self.tr("Anyone on Wi-Fi")),
         ];
+        let is_enabled = self.receiver.mode != ReceiverMode::Off;
         let pending = self.receiver.pending_consent.clone();
         let active = self.receiver.active_session.clone();
 
         div()
-            .size_full()
+            .flex_1()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            // Access Policy Bar
+            .gap(px(12.0))
+            // Calm mode selector card
             .child(
                 div()
                     .p(px(14.0))
@@ -865,53 +878,67 @@ impl CastView {
                     .border_1()
                     .border_color(rgb(pal.border))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(div().text_sm().child("AirPlay & Google Cast Receiver"))
+                            .gap(px(3.0))
+                            .child(div().text_sm().child(self.tr("Receive on This Screen")))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
-                                    .child("Off by default • LAN-only bind • 4-digit PIN"),
+                                    .child(self.tr(
+                                        "Allow nearby Apple or Google devices to cast here.",
+                                    )),
                             ),
                     )
                     .child(
                         div()
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.bg))
+                            .border_1()
+                            .border_color(rgb(pal.border))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .children(modes.into_iter().map(|m| {
+                            .gap(px(3.0))
+                            .children(modes.into_iter().map(|(m, label)| {
                                 let active_m = self.receiver.mode == m;
                                 div()
                                     .id(SharedString::from(format!("rmode-{}", m.label())))
-                                    .px(px(10.0))
-                                    .py(px(5.0))
+                                    .flex_1()
+                                    .py(px(6.0))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_xs()
-                                    .text_color(rgb(if active_m { 0xFFFFFF } else { pal.text }))
+                                    .text_color(rgb(if active_m {
+                                        0xFFFFFF
+                                    } else {
+                                        pal.text
+                                    }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_receiver_mode(m, cx);
                                         cx.notify();
                                     }))
-                                    .child(m.label())
+                                    .child(label)
                                     .animated(
                                         SharedString::from(format!("rmode-anim-{}", m.label())),
                                         Motion::snappy(),
                                     )
-                                    .bg(if active_m { pal.accent } else { pal.surface })
+                                    .bg(if active_m { pal.accent } else { pal.bg })
                             })),
                     ),
             )
-            // PIN Badge
-            .child(
+            // Progressive disclosure: only show PIN + waiting state when receiver is enabled
+            .children(is_enabled.then(|| {
                 div()
-                    .p(px(12.0))
+                    .p(px(14.0))
                     .rounded(px(10.0))
                     .bg(rgb(pal.card))
                     .border_1()
@@ -925,7 +952,8 @@ impl CastView {
                             .items_center()
                             .gap(px(10.0))
                             .text_xs()
-                            .child("Pairing PIN:")
+                            .text_color(rgb(pal.muted))
+                            .child(self.tr("Pairing PIN"))
                             .child(
                                 div()
                                     .px(px(10.0))
@@ -933,6 +961,7 @@ impl CastView {
                                     .rounded(px(6.0))
                                     .bg(rgb(pal.surface))
                                     .text_sm()
+                                    .text_color(rgb(pal.text))
                                     .child(self.receiver.pin_code.clone()),
                             ),
                     )
@@ -949,12 +978,16 @@ impl CastView {
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.receiver.rotate_pin();
+                                if let Some(srv) = &this.receiver_server {
+                                    srv.set_pin(Some(this.receiver.pin_code.clone()));
+                                }
                                 cx.notify();
                             }))
-                            .child("New PIN"),
-                    ),
-            )
-            // Animated Incoming Cast Consent Prompt
+                            .child(self.tr("New PIN")),
+                    )
+                    .animated("pin-card", Motion::ease_out(ms(160)))
+                    .transition(true, Transition::opacity_from(0.0))
+            }))
             .children(pending.map(|req| {
                 div()
                     .p(px(14.0))
@@ -970,16 +1003,12 @@ impl CastView {
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .child(format!("Incoming {} Request", req.protocol.label())),
-                            )
+                            .child(div().text_sm().child(self.tr("Incoming Cast Request")))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
-                                    .child(format!("From {} ({})", req.sender_name, req.sender_ip)),
+                                    .child(req.sender_name),
                             ),
                     )
                     .child(
@@ -999,7 +1028,7 @@ impl CastView {
                                         this.receiver.decline_pending();
                                         cx.notify();
                                     }))
-                                    .child("Decline"),
+                                    .child(self.tr("Decline")),
                             )
                             .child(
                                 div()
@@ -1015,59 +1044,41 @@ impl CastView {
                                         this.receiver.accept_pending();
                                         cx.notify();
                                     }))
-                                    .child("Accept"),
+                                    .child(self.tr("Accept")),
                             ),
                     )
                     .animated("consent-card", Motion::snappy())
                     .transition(
                         true,
-                        Transition::move_edge(Edge::Top, 12.0)
+                        Transition::move_edge(Edge::Top, 10.0)
                             .combined(Transition::opacity_from(0.5)),
                     )
             }))
-            // Receiver Playback Viewport
-            .child(
+            .children(is_enabled.then(|| {
                 div()
                     .flex_1()
                     .w_full()
-                    .rounded(px(12.0))
-                    .bg(rgb(0x111318))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.surface))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xFFFFFF))
-                            .child(match active {
-                                Some(ref s) => format!("▶ {} — {}", s.peer_name, s.media_title),
-                                None => format!(
-                                    "Receiver Ready ({}) — Waiting for LAN sender",
-                                    self.receiver.mode.label()
-                                ),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(rgba(0xFFFFFF18))
-                            .text_xs()
-                            .text_color(rgb(0xC5CEDB))
-                            .child("Advertising _airplay._tcp & _googlecast._tcp when enabled"),
-                    ),
-            )
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(match active {
+                        Some(ref s) => format!("{} — {}", s.peer_name, s.media_title),
+                        None => self.tr("Waiting for a device to connect…"),
+                    })
+            }))
     }
 }
 
 impl Drop for CastView {
     fn drop(&mut self) {
-        self.disconnect_active_session();
+        self.disconnect_active_session_sync();
     }
 }
 
@@ -1105,7 +1116,7 @@ fn open_real_cast_session(
                     }
                 }
             });
-            Ok((tx, worker, "Live Screen Stream (CastV2)".into()))
+            Ok((tx, worker, "Google Cast".into()))
         }
         CastProtocol::AirPlay | CastProtocol::RaopAudio => {
             let mut client = AirPlayClient::connect_hap_transient(dev.ip, dev.port, None)?;
@@ -1154,7 +1165,7 @@ fn open_real_cast_session(
                     }
                 }
             });
-            Ok((tx, worker, "AirPlay 2 Live Mirror".into()))
+            Ok((tx, worker, "AirPlay".into()))
         }
     }
 }

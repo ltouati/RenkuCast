@@ -1,3 +1,27 @@
 1	ja	application/x-vnd.RenkuOS-Cast	0
-Cast to Device	Cast		デバイスにキャスト
-Receiver	Cast		レシーバー
+Send	Cast		送信
+Receive	Cast		受信
+Refresh	Cast		更新
+Scanning…	Cast		検索中…
+Nearby Devices	Cast		近くのデバイス
+No devices found	Cast		デバイスが見つかりません
+Check that your TV or speaker is on the same Wi-Fi.	Cast		テレビやスピーカーが同じWi-Fiに接続されているか確認してください。
+Scan Again	Cast		再検索
+Cast	Cast		キャスト
+Connecting…	Cast		接続中…
+Mirroring screen	Cast		画面をミラーリング中
+Stop	Cast		停止
+Stopped casting	Cast		キャストを停止しました
+Casting ended	Cast		キャストが終了しました
+Device is not on your local Wi-Fi network	Cast		ローカルWi-Fiネットワーク外のデバイスです
+Receive on This Screen	Cast		この画面で受信
+Allow nearby Apple or Google devices to cast here.	Cast		近くのAppleやGoogleデバイスからのキャストを許可します。
+Off	Cast		オフ
+Ask First	Cast		毎回確認
+Anyone on Wi-Fi	Cast		同じWi-Fiの全員
+Pairing PIN	Cast		ペアリングPIN
+New PIN	Cast		新しいPIN
+Incoming Cast Request	Cast		キャストのリクエスト
+Decline	Cast		拒否
+Accept	Cast		許可
+Waiting for a device to connect…	Cast		デバイスの接続を待っています…
