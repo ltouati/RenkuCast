@@ -1801,11 +1801,37 @@ fn extract_pin_digit(key: &str, key_char: Option<&str>) -> Option<char> {
     None
 }
 
+fn sender_log(file: &mut Option<std::fs::File>, msg: &str) {
+    use std::io::Write as _;
+    if let Some(f) = file.as_mut() {
+        let _ = writeln!(f, "[sender] {msg}");
+        let _ = f.flush();
+    }
+}
+
 fn open_real_cast_session(
     dev: &DiscoveredDevice,
     pin: Option<&str>,
     pending_hap: Option<PendingHapPairing>,
 ) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
+    let mut slog = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(std::env::temp_dir().join("renku-cast-sender.log"))
+        .ok();
+    sender_log(
+        &mut slog,
+        &format!(
+            "connect target={} ip={} port={} proto={:?} has_pin={} has_pending={}",
+            dev.name,
+            dev.ip,
+            dev.port,
+            dev.protocol,
+            pin.is_some(),
+            pending_hap.is_some()
+        ),
+    );
     match dev.protocol {
         CastProtocol::GoogleCast => {
             let mut stream_srv = ScreenStreamServer::start(dev.ip, 6)?;
@@ -1841,26 +1867,58 @@ fn open_real_cast_session(
         }
         CastProtocol::AirPlay | CastProtocol::RaopAudio => {
             let mut client = match (pending_hap, pin) {
-                (Some(pending), Some(p)) if !p.is_empty() => pending
-                    .finish_with_pin(p)
-                    .or_else(|_| AirPlayClient::connect_hap_transient(dev.ip, dev.port, Some(p)))?,
-                _ => AirPlayClient::connect_hap_transient(dev.ip, dev.port, pin)?,
+                (Some(pending), Some(p)) if !p.is_empty() => match pending.finish_with_pin(p) {
+                    Ok(c) => {
+                        sender_log(&mut slog, "HAP M3->M4 completed on live pending session");
+                        c
+                    }
+                    Err(e) => {
+                        sender_log(
+                            &mut slog,
+                            &format!("pending finish_with_pin failed ({e}); retrying fresh"),
+                        );
+                        AirPlayClient::connect_hap_transient(dev.ip, dev.port, Some(p))
+                            .inspect_err(|e2| sender_log(&mut slog, &format!("fresh HAP failed: {e2}")))?
+                    }
+                },
+                _ => AirPlayClient::connect_hap_transient(dev.ip, dev.port, pin)
+                    .inspect_err(|e| sender_log(&mut slog, &format!("HAP connect failed: {e}")))?,
             };
-            let _ = client.send_options();
+            sender_log(&mut slog, "HAP encrypted channel established");
+            match client.send_options() {
+                Ok(r) => sender_log(&mut slog, &format!("OPTIONS -> {}", r.status_line)),
+                Err(e) => sender_log(&mut slog, &format!("OPTIONS err: {e}")),
+            }
             let first_jpg = encode_screen_jpeg(1280, 720, 75)?;
-            let photo_ok = client
-                .send_photo(&first_jpg)
-                .map(|r| r.status_code < 400)
-                .unwrap_or(false);
+            let photo_res = client.send_photo(&first_jpg);
+            let photo_ok = match &photo_res {
+                Ok(r) => {
+                    sender_log(
+                        &mut slog,
+                        &format!("PUT /photo #1 -> {} ({} bytes)", r.status_line, first_jpg.len()),
+                    );
+                    r.status_code < 400
+                }
+                Err(e) => {
+                    sender_log(&mut slog, &format!("PUT /photo #1 err: {e}"));
+                    false
+                }
+            };
             let mut fallback_srv = if !photo_ok {
                 let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
+                sender_log(&mut slog, &format!("falling back to POST /play url={}", srv.mjpeg_url));
                 match client.send_play(&srv.mjpeg_url, 0.0) {
-                    Ok(r) if r.status_code < 400 => Some(srv),
+                    Ok(r) if r.status_code < 400 => {
+                        sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
+                        Some(srv)
+                    }
                     Ok(r) => {
+                        sender_log(&mut slog, &format!("POST /play rejected: {}", r.status_line));
                         srv.shutdown();
                         return Err(format!("AirPlay /play rejected: {}", r.status_line));
                     }
                     Err(e) => {
+                        sender_log(&mut slog, &format!("POST /play err: {e}"));
                         srv.shutdown();
                         return Err(format!("AirPlay /play failed: {e}"));
                     }
@@ -1870,10 +1928,12 @@ fn open_real_cast_session(
             };
             let (tx, rx) = mpsc::channel::<SenderCmd>();
             let worker = thread::spawn(move || {
+                let mut sent_frames: u64 = 1;
                 loop {
                     match rx.recv_timeout(Duration::from_millis(250)) {
                         Ok(SenderCmd::SetVolume(_)) => {}
                         Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            sender_log(&mut slog, "sender worker stopping by user request");
                             let _ = client.send_stop();
                             if let Some(mut srv) = fallback_srv.take() {
                                 srv.shutdown();
@@ -1881,11 +1941,29 @@ fn open_real_cast_session(
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if photo_ok
-                                && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75)
-                                && client.send_photo(&jpg).is_err()
-                            {
-                                break;
+                            if photo_ok && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75) {
+                                match client.send_photo(&jpg) {
+                                    Ok(r) if r.status_code < 400 => {
+                                        sent_frames += 1;
+                                        if sent_frames <= 3 || sent_frames.is_multiple_of(40) {
+                                            sender_log(
+                                                &mut slog,
+                                                &format!("PUT /photo #{sent_frames} -> {}", r.status_line),
+                                            );
+                                        }
+                                    }
+                                    Ok(r) => {
+                                        sender_log(
+                                            &mut slog,
+                                            &format!("PUT /photo failed status: {}", r.status_line),
+                                        );
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        sender_log(&mut slog, &format!("PUT /photo err: {e}"));
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }

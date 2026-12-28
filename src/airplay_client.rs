@@ -33,8 +33,21 @@ pub struct AirPlayClient {
     cseq: u32,
     cipher: Option<HapCipher>,
     read_buf: Vec<u8>,
+    session_id: String,
+    photo_seq: u32,
     pub peer_ip: Ipv4Addr,
     pub peer_port: u16,
+}
+
+fn generate_uuid_v4() -> String {
+    let b: [u8; 16] = csprng_bytes().unwrap_or([0x52; 16]);
+    let b6 = (b[6] & 0x0F) | 0x40;
+    let b8 = (b[8] & 0x3F) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b6, b[7], b8, b[9], b[10], b[11], b[12], b[13], b[14],
+        b[15]
+    )
 }
 
 /// Open AirPlay 2 HAP Pair-Setup session after M1→M2, held alive while the user
@@ -120,6 +133,8 @@ impl AirPlayClient {
             cseq: 0,
             cipher: None,
             read_buf: Vec::with_capacity(1024),
+            session_id: generate_uuid_v4(),
+            photo_seq: 0,
             peer_ip: ip,
             peer_port: port,
         };
@@ -207,10 +222,14 @@ impl AirPlayClient {
         // Validate URL safety via RtspRequest::build_play_request
         let _ = RtspRequest::build_play_request(url, start_pos)?;
         let body = format!("Content-Location: {url}\nStart-Position: {start_pos:.3}\n");
-        self.send_rtsp(
+        let sid = self.session_id.clone();
+        self.send_http(
             "POST",
             "/play",
-            &[("Content-Type", "text/parameters")],
+            &[
+                ("Content-Type", "text/parameters"),
+                ("X-Apple-Session-ID", sid.as_str()),
+            ],
             body.as_bytes(),
         )
     }
@@ -221,19 +240,30 @@ impl AirPlayClient {
         if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
             return Err("invalid JPEG payload for AirPlay /photo".into());
         }
-        self.send_rtsp(
+        self.photo_seq = self.photo_seq.wrapping_add(1);
+        let sid = self.session_id.clone();
+        let asset_key = format!("{}-{}", self.session_id, self.photo_seq);
+        self.send_http(
             "PUT",
             "/photo",
             &[
                 ("Content-Type", "image/jpeg"),
                 ("X-Apple-Transition", "None"),
+                ("X-Apple-AssetKey", asset_key.as_str()),
+                ("X-Apple-Session-ID", sid.as_str()),
             ],
             jpeg,
         )
     }
 
     pub fn send_stop(&mut self) -> Result<RtspResponse, String> {
-        self.send_rtsp("POST", "/stop", &[], &[])
+        let sid = self.session_id.clone();
+        self.send_http(
+            "POST",
+            "/stop",
+            &[("X-Apple-Session-ID", sid.as_str())],
+            &[],
+        )
     }
 
     pub fn send_rate(&mut self, playing: bool) -> Result<RtspResponse, String> {
@@ -242,7 +272,18 @@ impl AirPlayClient {
         } else {
             "/rate?value=0.000000"
         };
-        self.send_rtsp("POST", uri, &[], &[])
+        let sid = self.session_id.clone();
+        self.send_http("POST", uri, &[("X-Apple-Session-ID", sid.as_str())], &[])
+    }
+
+    pub fn send_http(
+        &mut self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RtspResponse, String> {
+        self.send_wire("HTTP/1.1", method, uri, headers, body)
     }
 
     pub fn send_rtsp(
@@ -252,16 +293,27 @@ impl AirPlayClient {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<RtspResponse, String> {
+        self.send_wire("RTSP/1.0", method, uri, headers, body)
+    }
+
+    fn send_wire(
+        &mut self,
+        protocol: &str,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RtspResponse, String> {
         if let Some(cipher) = self.cipher.as_mut() {
             self.cseq += 1;
-            let raw = format_rtsp(method, uri, self.cseq, headers, body)?;
+            let raw = format_wire(protocol, method, uri, self.cseq, headers, body)?;
             let wire = cipher.encrypt_blocks(&raw)?;
             self.stream
                 .write_all(&wire)
-                .map_err(|e| format!("encrypted RTSP write failed: {e}"))?;
+                .map_err(|e| format!("encrypted {protocol} write failed: {e}"))?;
             read_encrypted_rtsp_response(&mut self.stream, cipher, &mut self.read_buf)
         } else {
-            self.send_raw_rtsp(method, uri, headers, body)
+            self.send_raw_wire(protocol, method, uri, headers, body)
         }
     }
 
@@ -272,11 +324,22 @@ impl AirPlayClient {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<RtspResponse, String> {
+        self.send_raw_wire("RTSP/1.0", method, uri, headers, body)
+    }
+
+    fn send_raw_wire(
+        &mut self,
+        protocol: &str,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RtspResponse, String> {
         self.cseq += 1;
-        let raw = format_rtsp(method, uri, self.cseq, headers, body)?;
+        let raw = format_wire(protocol, method, uri, self.cseq, headers, body)?;
         self.stream
             .write_all(&raw)
-            .map_err(|e| format!("RTSP write failed: {e}"))?;
+            .map_err(|e| format!("{protocol} write failed: {e}"))?;
         read_rtsp_response(&mut self.stream, &mut self.read_buf)
     }
 }
@@ -294,7 +357,8 @@ fn has_ctl(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
-fn format_rtsp(
+fn format_wire(
+    protocol: &str,
     method: &str,
     uri: &str,
     cseq: u32,
@@ -304,7 +368,11 @@ fn format_rtsp(
     if method.is_empty() || uri.is_empty() || has_ctl(method) || has_ctl(uri) {
         return Err("illegal control character in RTSP request line".into());
     }
-    let mut out = format!("{method} {uri} RTSP/1.0\r\nCSeq: {cseq}\r\nUser-Agent: AirPlay/320.20\r\n");
+    let mut out = if protocol == "HTTP/1.1" {
+        format!("{method} {uri} HTTP/1.1\r\nUser-Agent: MediaControl/1.0\r\n")
+    } else {
+        format!("{method} {uri} {protocol}\r\nCSeq: {cseq}\r\nUser-Agent: AirPlay/320.20\r\n")
+    };
     for (k, v) in headers {
         if k.is_empty() || has_ctl(k) || has_ctl(v) {
             return Err("illegal control character in RTSP header".into());
