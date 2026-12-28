@@ -116,6 +116,7 @@ pub struct CastView {
     companion_receiver: Option<CompanionReceiver>,
     mirror_window: Option<WindowHandle<MirrorView>>,
     mirror_window_opening: bool,
+    mirror_gen: u64,
     last_received_jpeg: Option<Vec<u8>>,
     decoding_frame: bool,
     _receiver_poll_task: Option<gpui::Task<()>>,
@@ -187,6 +188,7 @@ impl CastView {
             companion_receiver: None,
             mirror_window: None,
             mirror_window_opening: false,
+            mirror_gen: 0,
             last_received_jpeg: None,
             decoding_frame: false,
             _receiver_poll_task: None,
@@ -364,6 +366,7 @@ impl CastView {
     }
 
     fn close_mirror_window(&mut self, cx: &mut Context<Self>) {
+        self.mirror_gen = self.mirror_gen.wrapping_add(1);
         self.last_received_jpeg = None;
         self.mirror_window_opening = false;
         if let Some(handle) = self.mirror_window.take() {
@@ -485,6 +488,7 @@ impl CastView {
                                         && let Some(bytes) = comp.try_recv_latest_frame()
                                     {
                                         view.decoding_frame = true;
+                                        let gen_id = view.mirror_gen;
                                         view.last_received_jpeg = Some(bytes.clone());
                                         cx.spawn(async move |this, cx| {
                                             let decoded = cx
@@ -495,6 +499,9 @@ impl CastView {
                                                 .await;
                                             let _ = this.update(cx, |v, cx| {
                                                 v.decoding_frame = false;
+                                                if v.mirror_gen != gen_id {
+                                                    return;
+                                                }
                                                 if let Some(frame) = decoded {
                                                     v.present_received_frame(
                                                         frame,
