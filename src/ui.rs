@@ -1148,6 +1148,7 @@ impl CastView {
         let active_idx = self.pin_input.len().min(3);
 
         let digit_boxes = div()
+            .w_full()
             .flex()
             .items_center()
             .justify_center()
@@ -1191,6 +1192,11 @@ impl CastView {
         } else {
             self.tr("Pair")
         };
+        let pair_action = if can_pair {
+            DialogAction::primary(pair_label)
+        } else {
+            DialogAction::standard(pair_label).with_enabled(false)
+        };
         let spec = DialogSpec::new(self.tr("Enter AirPlay PIN"))
             .subtitle(format!(
                 "{} ({})",
@@ -1200,7 +1206,7 @@ impl CastView {
             .error(self.pin_error.clone())
             .width(340.0)
             .action(DialogAction::standard(self.tr("Cancel")))
-            .action(DialogAction::primary(pair_label).with_enabled(can_pair));
+            .action(pair_action);
 
         let view_entity = cx.entity().clone();
         Some(
@@ -1931,10 +1937,14 @@ fn open_real_cast_session(
                         sender_log(&mut slog, "HAP M3->M4 completed on live pending session");
                         c
                     }
+                    Err(e) if e.contains("HAP error [02]") || e.contains("auth rejected") || e.contains("HAP error [03]") => {
+                        sender_log(&mut slog, &format!("pending finish_with_pin rejected: {e}"));
+                        return Err(e);
+                    }
                     Err(e) => {
                         sender_log(
                             &mut slog,
-                            &format!("pending finish_with_pin failed ({e}); retrying fresh"),
+                            &format!("pending session stale ({e}); retrying fresh"),
                         );
                         AirPlayClient::connect_hap_transient(dev.ip, dev.port, Some(p))
                             .inspect_err(|e2| sender_log(&mut slog, &format!("fresh HAP failed: {e2}")))?
