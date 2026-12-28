@@ -1,36 +1,52 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust RenkuCast Receiver network service:
-//! - TCP HTTP/RTSP receiver (`GET /info`, `OPTIONS *`, `POST /play`, `POST /stop`)
-//! - Strict LAN-only access, URL validation, peer-owned session control, and
-//!   total per-request deadlines (Slowloris-resistant, instant non-blocking shutdown)
-//! - Channel-driven architecture (zero `Arc<Mutex>`, owned state inside worker)
+//! Pure-Rust AirPlay 2 & RenkuCast Receiver network service:
+//! - Persistent HTTP/RTSP receiver supporting Apple plist `GET /info`,
+//!   `GET /playback-info`, `OPTIONS *`, server-side HAP `/pair-pin-start` +
+//!   `/pair-setup` (M1–M4 SRP-6a + ChaCha20-Poly1305 encrypted channel),
+//!   `PUT /photo` (live JPEG/PNG display), `POST /play`, `POST /stop`/`TEARDOWN`,
+//!   and explicit `501` notice on FairPlay `/fp-setup`.
+//! - Full RFC 6762 / Apple AirPlay & RAOP Bonjour mDNS responder on UDP 5353.
+//! - Zero `Arc<Mutex>`, `#![forbid(unsafe_code)]`, strict LAN-only enforcement.
 
 #![forbid(unsafe_code)]
 
 use crate::airplay::{MAX_RTSP_HEADER_BYTES, RtspRequest, constant_time_eq};
+use crate::hap::{
+    HAP_BLOCK_MAX, HAP_FLAG_TRANSIENT, HapCipher, SrpServerSession, TLV_ERROR, TLV_FLAGS,
+    TLV_PROOF, TLV_PUBLIC_KEY, TLV_SALT, TLV_STATE, tlv8_decode, tlv8_encode, tlv8_find,
+};
 use crate::mdns::{
-    CastProtocol, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement,
+    MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement,
     encode_raop_announcement, query_matches_airplay,
 };
 use crate::receiver::{ReceiverMode, is_lan_ipv4};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const MAX_BODY_BYTES: usize = 64 * 1024;
-const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+const MAX_PHOTO_BODY_BYTES: usize = 8 * 1024 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_CONNS: usize = 4;
+const EVENT_QUEUE_CAPACITY: usize = 16;
+const MAX_FAILED_PIN_ATTEMPTS: u32 = 5;
+const PIN_LOCKOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiverEvent {
     Listening { port: u16 },
+    PinPrompt { peer_ip: Ipv4Addr },
+    PhotoReceived { peer_ip: Ipv4Addr, image_bytes: Vec<u8> },
     PlayRequested { peer_ip: Ipv4Addr, url: String },
     Stopped { peer_ip: Ipv4Addr },
+    FairPlayUnsupported { peer_ip: Ipv4Addr },
     Rejected { peer_ip: Ipv4Addr, reason: String },
 }
 
@@ -40,23 +56,64 @@ pub enum ReceiverControl {
     SetPin(Option<String>),
 }
 
-struct WorkerState {
+#[derive(Clone)]
+struct PinLockout {
+    started_at: Instant,
+    failures: Arc<AtomicU32>,
+    locked_until_sec: Arc<AtomicU64>,
+}
+
+impl PinLockout {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            failures: Arc::new(AtomicU32::new(0)),
+            locked_until_sec: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        let now = self.started_at.elapsed().as_secs();
+        now < self.locked_until_sec.load(Ordering::Acquire)
+    }
+
+    fn record_failure(&self) -> bool {
+        let count = self.failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if count >= MAX_FAILED_PIN_ATTEMPTS {
+            let until = self.started_at.elapsed().as_secs() + PIN_LOCKOUT_SECS;
+            self.locked_until_sec.store(until, Ordering::Release);
+            self.failures.store(0, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_success(&self) {
+        self.failures.store(0, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+struct SharedConfig {
     mode: ReceiverMode,
     required_pin: Option<String>,
-    active_peer: Option<Ipv4Addr>,
+    device_name: String,
+    lan_ip: Ipv4Addr,
+    lockout: PinLockout,
 }
 
 pub struct ReceiverServer {
     pub port: u16,
     stop: Arc<AtomicBool>,
-    ctrl_tx: Sender<ReceiverControl>,
+    ctrl_tx: mpsc::Sender<ReceiverControl>,
     event_rx: Receiver<ReceiverEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ReceiverServer {
-    /// Starts the RenkuCast Receiver listener on `0.0.0.0:<port>` (`0` for ephemeral)
-    /// and announces our LAN IP via mDNS when enabled.
+    /// Starts the AirPlay / RenkuCast Receiver listener on `0.0.0.0:<port>` (`0`
+    /// for ephemeral) and runs the Bonjour mDNS responder when enabled.
     pub fn start(port: u16, initial_mode: ReceiverMode, device_name: String) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
             .map_err(|e| format!("failed to bind receiver on port {port}: {e}"))?;
@@ -71,31 +128,28 @@ impl ReceiverServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
-        let _ = event_tx.send(ReceiverEvent::Listening { port: actual_port });
+        let (event_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let _ = event_tx.try_send(ReceiverEvent::Listening { port: actual_port });
 
         let worker = thread::spawn(move || {
-            let mut state = WorkerState {
-                mode: initial_mode,
-                required_pin: None,
-                active_peer: None,
-            };
+            let mut mode = initial_mode;
+            let mut required_pin: Option<String> = None;
+            let active_conns = Arc::new(AtomicUsize::new(0));
+            let lockout = PinLockout::new();
             let mut mdns_responder = MdnsResponder::new(&device_name, actual_port);
-            if state.mode != ReceiverMode::Off {
+            if mode != ReceiverMode::Off {
                 mdns_responder.announce(120);
             }
             let mut last_announce = Instant::now();
+
             while !stop_bg.load(Ordering::Acquire) {
                 while let Ok(cmd) = ctrl_rx.try_recv() {
                     match cmd {
                         ReceiverControl::SetMode(next) => {
-                            let turned_on =
-                                state.mode == ReceiverMode::Off && next != ReceiverMode::Off;
-                            let turned_off =
-                                state.mode != ReceiverMode::Off && next == ReceiverMode::Off;
-                            state.mode = next;
+                            let turned_on = mode == ReceiverMode::Off && next != ReceiverMode::Off;
+                            let turned_off = mode != ReceiverMode::Off && next == ReceiverMode::Off;
+                            mode = next;
                             if turned_off {
-                                state.active_peer = None;
                                 mdns_responder.stop_advertising();
                             } else if turned_on {
                                 mdns_responder.announce(120);
@@ -103,11 +157,11 @@ impl ReceiverServer {
                             }
                         }
                         ReceiverControl::SetPin(pin) => {
-                            state.required_pin = pin;
+                            required_pin = pin;
                         }
                     }
                 }
-                if state.mode != ReceiverMode::Off {
+                if mode != ReceiverMode::Off {
                     mdns_responder.poll_and_respond();
                     if last_announce.elapsed() >= Duration::from_secs(15) {
                         mdns_responder.announce(120);
@@ -115,11 +169,46 @@ impl ReceiverServer {
                     }
                 }
                 match listener.accept() {
-                    Ok((stream, addr)) => {
+                    Ok((mut stream, addr)) => {
                         let IpAddr::V4(peer_ip) = addr.ip() else {
                             continue;
                         };
-                        handle_client(stream, peer_ip, &mut state, &device_name, &stop_bg, &event_tx);
+                        if !is_lan_ipv4(peer_ip) || mode == ReceiverMode::Off {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                            let _ = event_tx.try_send(ReceiverEvent::Rejected {
+                                peer_ip,
+                                reason: if mode == ReceiverMode::Off {
+                                    "Receiver is Off".into()
+                                } else {
+                                    "Non-LAN peer refused".into()
+                                },
+                            });
+                            continue;
+                        }
+                        let Some(guard) =
+                            ConnGuard::try_enter(Arc::clone(&active_conns), MAX_CONCURRENT_CONNS)
+                        else {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                            );
+                            continue;
+                        };
+                        let cfg = SharedConfig {
+                            mode,
+                            required_pin: required_pin.clone(),
+                            device_name: device_name.clone(),
+                            lan_ip: detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST),
+                            lockout: lockout.clone(),
+                        };
+                        let stop_c = Arc::clone(&stop_bg);
+                        let tx_c = event_tx.clone();
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            handle_connection(stream, peer_ip, cfg, &stop_c, &tx_c);
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
@@ -127,7 +216,7 @@ impl ReceiverServer {
                     Err(_) => break,
                 }
             }
-            if state.mode != ReceiverMode::Off {
+            if mode != ReceiverMode::Off {
                 mdns_responder.stop_advertising();
             }
         });
@@ -167,136 +256,574 @@ impl Drop for ReceiverServer {
     }
 }
 
-fn handle_client(
+struct ConnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnGuard {
+    fn try_enter(counter: Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self { counter })
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn check_pin_auth(
+    req: &RtspRequest,
+    cfg: &SharedConfig,
+    cipher_active: bool,
+) -> Result<(), (&'static str, &'static str)> {
+    if cipher_active {
+        return Ok(());
+    }
+    let Some(expected_pin) = &cfg.required_pin else {
+        return Ok(());
+    };
+    if cfg.lockout.is_locked() {
+        return Err(("429 Too Many Requests", "Too many failed PIN attempts"));
+    }
+    let supplied = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("X-Renku-PIN"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    if !constant_time_eq(expected_pin.as_bytes(), supplied.as_bytes()) {
+        cfg.lockout.record_failure();
+        return Err(("401 Unauthorized", "Invalid PIN"));
+    }
+    cfg.lockout.record_success();
+    Ok(())
+}
+
+fn handle_connection(
     mut stream: TcpStream,
     peer_ip: Ipv4Addr,
-    state: &mut WorkerState,
-    device_name: &str,
+    cfg: SharedConfig,
     stop: &AtomicBool,
-    event_tx: &Sender<ReceiverEvent>,
+    event_tx: &SyncSender<ReceiverEvent>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    if !is_lan_ipv4(peer_ip) || state.mode == ReceiverMode::Off {
-        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-        let _ = event_tx.send(ReceiverEvent::Rejected {
-            peer_ip,
-            reason: if state.mode == ReceiverMode::Off {
-                "Receiver is Off".into()
-            } else {
-                "Non-LAN peer refused".into()
-            },
-        });
-        return;
-    }
+    let mut plain_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut enc_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut cipher: Option<HapCipher> = None;
+    let mut pending_srp: Option<SrpServerSession> = None;
+    let mut last_activity = Instant::now();
 
-    let Ok((req, body)) = read_http_or_rtsp(&mut stream, stop) else {
-        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
-        return;
-    };
+    while !stop.load(Ordering::Acquire) && last_activity.elapsed() < IDLE_CONN_TIMEOUT {
+        let req_res = match read_next_request(
+            &mut stream,
+            &mut cipher,
+            &mut plain_buf,
+            &mut enc_buf,
+            stop,
+        ) {
+            Ok(Some(r)) => r,
+            Ok(None) => break, // clean EOF or idle timeout
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    &mut cipher,
+                    "RTSP/1.0 400 Bad Request",
+                    None,
+                    &[],
+                    &[],
+                );
+                break;
+            }
+        };
+        last_activity = Instant::now();
+        let (req, body) = req_res;
+        let cseq = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("CSeq"))
+            .map(|(_, v)| v.as_str());
+        let proto_ver = if req.version.starts_with("RTSP/") {
+            "RTSP/1.0"
+        } else {
+            "HTTP/1.1"
+        };
 
-    match (req.method.as_str(), req.uri.as_str()) {
-        ("GET", "/info") => {
-            let json = serde_json::json!({
-                "name": device_name,
-                "model": "RenkuOS",
-                "protocols": [CastProtocol::AirPlay.label(), CastProtocol::GoogleCast.label()],
-                "mode": state.mode.label(),
-            })
-            .to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                json.len(),
-                json
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-        ("OPTIONS", "*") => {
-            let resp = "RTSP/1.0 200 OK\r\nPublic: OPTIONS, GET, POST, TEARDOWN\r\nContent-Length: 0\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-        }
-        ("POST", "/play") => {
-            if let Some(expected_pin) = &state.required_pin {
-                let supplied = req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("X-Renku-PIN"))
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or("");
-                if !constant_time_eq(expected_pin.as_bytes(), supplied.as_bytes()) {
-                    let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
-                    let _ = event_tx.send(ReceiverEvent::Rejected {
-                        peer_ip,
-                        reason: "Invalid PIN".into(),
-                    });
-                    return;
+        let uri_path = req.uri.split('?').next().unwrap_or(req.uri.as_str());
+        match (req.method.as_str(), uri_path) {
+            ("GET", "/info") => {
+                let plist = build_airplay_info_plist(&cfg.device_name, cfg.lan_ip);
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[("Content-Type", "text/x-apple-plist+xml")],
+                    plist.as_bytes(),
+                )
+                .is_err()
+                {
+                    break;
                 }
             }
-            if let Some(owner) = state.active_peer
-                && owner != peer_ip
-            {
-                let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
-                return;
+            ("GET", "/playback-info") => {
+                let plist = build_playback_info_plist();
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[("Content-Type", "text/x-apple-plist+xml")],
+                    plist.as_bytes(),
+                )
+                .is_err()
+                {
+                    break;
+                }
             }
-            let text = String::from_utf8_lossy(&body);
-            let url = text
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    if k.trim().eq_ignore_ascii_case("Content-Location") {
-                        Some(v.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default();
-            if !(url.starts_with("http://") || url.starts_with("https://"))
-                || RtspRequest::build_play_request(&url, 0.0).is_err()
-            {
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
-                return;
+            ("OPTIONS", "*") => {
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[(
+                        "Public",
+                        "ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER, POST, GET, PUT",
+                    )],
+                    &[],
+                )
+                .is_err()
+                {
+                    break;
+                }
             }
-            state.active_peer = Some(peer_ip);
-            let _ = event_tx.send(ReceiverEvent::PlayRequested { peer_ip, url });
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-        }
-        ("POST", "/stop") | ("TEARDOWN", _) => {
-            if let Some(owner) = state.active_peer
-                && owner != peer_ip
-            {
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-                return;
+            ("POST", "/pair-pin-start") => {
+                let _ = event_tx.try_send(ReceiverEvent::PinPrompt { peer_ip });
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[],
+                    &[],
+                )
+                .is_err()
+                {
+                    break;
+                }
             }
-            state.active_peer = None;
-            let _ = event_tx.send(ReceiverEvent::Stopped { peer_ip });
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-        }
-        _ => {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            ("POST", "/pair-setup") => {
+                if cipher.is_some() {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 400 Bad Request"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    break;
+                }
+                if cfg.lockout.is_locked() {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 429 Too Many Requests"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    break;
+                }
+                let Some((resp_body, new_cipher, auth_failed)) =
+                    handle_pair_setup(&body, &cfg, &mut pending_srp)
+                else {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 400 Bad Request"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    break;
+                };
+                // Send M2 or M4 in plaintext BEFORE upgrading the connection to HapCipher.
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[("Content-Type", "application/octet-stream")],
+                    &resp_body,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                if auth_failed {
+                    cfg.lockout.record_failure();
+                    let _ = event_tx.try_send(ReceiverEvent::Rejected {
+                        peer_ip,
+                        reason: "AirPlay pairing PIN mismatch".into(),
+                    });
+                    break;
+                }
+                if let Some(c) = new_cipher {
+                    cfg.lockout.record_success();
+                    cipher = Some(c);
+                }
+            }
+            ("POST", "/fp-setup") => {
+                let _ = event_tx.try_send(ReceiverEvent::FairPlayUnsupported { peer_ip });
+                let _ = write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 501 Not Implemented"),
+                    cseq,
+                    &[],
+                    &[],
+                );
+                break;
+            }
+            ("PUT", "/photo") => {
+                if let Err((code, reason)) = check_pin_auth(&req, &cfg, cipher.is_some()) {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} {code}"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    let _ = event_tx.try_send(ReceiverEvent::Rejected {
+                        peer_ip,
+                        reason: reason.into(),
+                    });
+                    break;
+                }
+                let is_jpeg = body.len() >= 4 && body[0] == 0xFF && body[1] == 0xD8;
+                let is_png =
+                    body.len() >= 8 && &body[0..8] == b"\x89PNG\r\n\x1a\n";
+                if !is_jpeg && !is_png {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 415 Unsupported Media Type"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    continue;
+                }
+                let _ = event_tx.try_send(ReceiverEvent::PhotoReceived {
+                    peer_ip,
+                    image_bytes: body,
+                });
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[],
+                    &[],
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            ("POST", "/play") => {
+                if let Err((code, reason)) = check_pin_auth(&req, &cfg, cipher.is_some()) {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} {code}"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    let _ = event_tx.try_send(ReceiverEvent::Rejected {
+                        peer_ip,
+                        reason: reason.into(),
+                    });
+                    break;
+                }
+                let text = String::from_utf8_lossy(&body);
+                let url = text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("Content-Location") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                if !(url.starts_with("http://") || url.starts_with("https://"))
+                    || RtspRequest::build_play_request(&url, 0.0).is_err()
+                {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} 400 Bad Request"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    continue;
+                }
+                let _ = event_tx.try_send(ReceiverEvent::PlayRequested { peer_ip, url });
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[],
+                    &[],
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            ("POST", "/stop") | ("TEARDOWN", _) => {
+                if let Err((code, reason)) = check_pin_auth(&req, &cfg, cipher.is_some()) {
+                    let _ = write_response(
+                        &mut stream,
+                        &mut cipher,
+                        &format!("{proto_ver} {code}"),
+                        cseq,
+                        &[],
+                        &[],
+                    );
+                    let _ = event_tx.try_send(ReceiverEvent::Rejected {
+                        peer_ip,
+                        reason: reason.into(),
+                    });
+                    break;
+                }
+                let _ = event_tx.try_send(ReceiverEvent::Stopped { peer_ip });
+                let _ = write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[],
+                    &[],
+                );
+                break;
+            }
+            ("POST", "/rate") | ("POST", "/scrub") => {
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 200 OK"),
+                    cseq,
+                    &[],
+                    &[],
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            _ => {
+                if write_response(
+                    &mut stream,
+                    &mut cipher,
+                    &format!("{proto_ver} 404 Not Found"),
+                    cseq,
+                    &[],
+                    &[],
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }
 
-fn read_http_or_rtsp(stream: &mut TcpStream, stop: &AtomicBool) -> Result<(RtspRequest, Vec<u8>), String> {
-    let deadline = Instant::now() + REQUEST_DEADLINE;
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 2048];
+fn parse_tlv_le_u32(bytes: &[u8]) -> u32 {
+    let mut val = 0u32;
+    for (i, &b) in bytes.iter().take(4).enumerate() {
+        val |= u32::from(b) << (i * 8);
+    }
+    val
+}
+
+fn handle_pair_setup(
+    body: &[u8],
+    cfg: &SharedConfig,
+    pending_srp: &mut Option<SrpServerSession>,
+) -> Option<(Vec<u8>, Option<HapCipher>, bool)> {
+    let tlvs = tlv8_decode(body).ok()?;
+    let state = tlv8_find(&tlvs, TLV_STATE).and_then(|s| s.first().copied())?;
+    match state {
+        1 => {
+            let flags = tlv8_find(&tlvs, TLV_FLAGS)
+                .map(parse_tlv_le_u32)
+                .unwrap_or(0);
+            let is_transient = (flags & HAP_FLAG_TRANSIENT) != 0;
+            let pin = if is_transient && cfg.mode == ReceiverMode::CurrentNetwork {
+                "3939"
+            } else {
+                cfg.required_pin.as_deref().unwrap_or("3939")
+            };
+            let srp = SrpServerSession::start("Pair-Setup", pin).ok()?;
+            let m2 = tlv8_encode(&[
+                (TLV_STATE, &[0x02]),
+                (TLV_SALT, srp.salt()),
+                (TLV_PUBLIC_KEY, srp.public_b()),
+            ]);
+            *pending_srp = Some(srp);
+            Some((m2, None, false))
+        }
+        3 => {
+            let srp = pending_srp.take()?;
+            let client_a = tlv8_find(&tlvs, TLV_PUBLIC_KEY)?;
+            let client_m1 = tlv8_find(&tlvs, TLV_PROOF)?;
+            match srp.verify_client(client_a, client_m1) {
+                Ok((m2_proof, session_key)) => {
+                    let cipher = HapCipher::from_srp_session_key_server(&session_key).ok()?;
+                    let m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_PROOF, &m2_proof)]);
+                    Some((m4, Some(cipher), false))
+                }
+                Err(_) => {
+                    // HAP Authentication error (0x02)
+                    let err_m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_ERROR, &[0x02])]);
+                    Some((err_m4, None, true))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    cipher: &mut Option<HapCipher>,
+    status_line: &str,
+    cseq: Option<&str>,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(), String> {
+    let mut raw = Vec::with_capacity(256 + body.len());
+    raw.extend_from_slice(status_line.as_bytes());
+    raw.extend_from_slice(b"\r\n");
+    if let Some(c) = cseq {
+        raw.extend_from_slice(format!("CSeq: {c}\r\n").as_bytes());
+    }
+    for (k, v) in headers {
+        raw.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    raw.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    raw.extend_from_slice(body);
+
+    if let Some(c) = cipher.as_mut() {
+        let wire = c.encrypt_blocks(&raw)?;
+        stream
+            .write_all(&wire)
+            .map_err(|e| format!("encrypted write failed: {e}"))?;
+    } else {
+        stream
+            .write_all(&raw)
+            .map_err(|e| format!("write failed: {e}"))?;
+    }
+    stream.flush().map_err(|e| format!("flush failed: {e}"))
+}
+
+fn fill_plaintext(
+    stream: &mut TcpStream,
+    cipher: &mut Option<HapCipher>,
+    plain_buf: &mut Vec<u8>,
+    enc_buf: &mut Vec<u8>,
+) -> Result<usize, std::io::Error> {
+    let mut tmp = [0u8; 4096];
+    let n = stream.read(&mut tmp)?;
+    if n == 0 {
+        return Ok(0);
+    }
+    if let Some(c) = cipher.as_mut() {
+        enc_buf.extend_from_slice(&tmp[..n]);
+        let mut produced = 0usize;
+        while enc_buf.len() >= 2 {
+            let block_len = u16::from_le_bytes([enc_buf[0], enc_buf[1]]) as usize;
+            if block_len == 0 || block_len > HAP_BLOCK_MAX {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid HAP block length",
+                ));
+            }
+            let frame_len = 2 + block_len + 16;
+            if enc_buf.len() < frame_len {
+                break;
+            }
+            let frame: Vec<u8> = enc_buf.drain(..frame_len).collect();
+            let pt = c
+                .decrypt_blocks(&frame)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            produced += pt.len();
+            plain_buf.extend_from_slice(&pt);
+        }
+        Ok(produced.max(1))
+    } else {
+        plain_buf.extend_from_slice(&tmp[..n]);
+        Ok(n)
+    }
+}
+
+fn read_next_request(
+    stream: &mut TcpStream,
+    cipher: &mut Option<HapCipher>,
+    plain_buf: &mut Vec<u8>,
+    enc_buf: &mut Vec<u8>,
+    stop: &AtomicBool,
+) -> Result<Option<(RtspRequest, Vec<u8>)>, String> {
+    let idle_deadline = Instant::now() + IDLE_CONN_TIMEOUT;
+    let mut req_deadline: Option<Instant> = None;
+
     let hdr_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = plain_buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
-        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some(dl) = req_deadline
+            && Instant::now() >= dl
+        {
             return Err("request header timed out".into());
         }
-        match stream.read(&mut tmp) {
-            Ok(0) => return Err("EOF before header end".into()),
-            Ok(n) => {
-                if buf.len().saturating_add(n) > MAX_RTSP_HEADER_BYTES {
+        if plain_buf.is_empty() && enc_buf.is_empty() && Instant::now() >= idle_deadline {
+            return Ok(None);
+        }
+        match fill_plaintext(stream, cipher, plain_buf, enc_buf) {
+            Ok(0) => {
+                if plain_buf.is_empty() && enc_buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err("EOF before header end".into());
+            }
+            Ok(_) => {
+                if req_deadline.is_none() && (!plain_buf.is_empty() || !enc_buf.is_empty()) {
+                    req_deadline = Some(Instant::now() + REQUEST_DEADLINE);
+                }
+                if plain_buf.len() > MAX_RTSP_HEADER_BYTES {
                     return Err("header too large".into());
                 }
-                buf.extend_from_slice(&tmp[..n]);
             }
             Err(e)
                 if matches!(
@@ -309,33 +836,40 @@ fn read_http_or_rtsp(stream: &mut TcpStream, stop: &AtomicBool) -> Result<(RtspR
             Err(e) => return Err(e.to_string()),
         }
     };
-    let req = RtspRequest::parse(&buf[..hdr_end + 4])?;
-    let mut content_len = 0usize;
+
+    let hdr_bytes: Vec<u8> = plain_buf.drain(..hdr_end + 4).collect();
+    let req = RtspRequest::parse(&hdr_bytes)?;
+    let is_photo = req.method == "PUT" && req.uri.starts_with("/photo");
+    let max_body = if is_photo {
+        MAX_PHOTO_BODY_BYTES
+    } else {
+        MAX_CONTROL_BODY_BYTES
+    };
+    let mut content_len: Option<usize> = None;
     for (k, v) in &req.headers {
         if k.eq_ignore_ascii_case("Content-Length") {
+            if content_len.is_some() {
+                return Err("duplicate Content-Length header".into());
+            }
             let parsed = v
                 .parse::<usize>()
                 .map_err(|_| "invalid Content-Length".to_string())?;
-            if parsed > MAX_BODY_BYTES {
+            if parsed > max_body {
                 return Err("request body exceeds limit".into());
             }
-            content_len = parsed;
+            content_len = Some(parsed);
         }
     }
-    let mut body = buf[hdr_end + 4..].to_vec();
-    if body.len() > content_len {
-        body.truncate(content_len);
-    }
-    while body.len() < content_len {
-        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+    let content_len = content_len.unwrap_or(0);
+
+    let body_deadline = Instant::now() + REQUEST_DEADLINE;
+    while plain_buf.len() < content_len {
+        if stop.load(Ordering::Acquire) || Instant::now() >= body_deadline {
             return Err("request body timed out".into());
         }
-        match stream.read(&mut tmp) {
+        match fill_plaintext(stream, cipher, plain_buf, enc_buf) {
             Ok(0) => return Err("premature EOF in request body".into()),
-            Ok(n) => {
-                let need = (content_len - body.len()).min(n);
-                body.extend_from_slice(&tmp[..need]);
-            }
+            Ok(_) => {}
             Err(e)
                 if matches!(
                     e.kind(),
@@ -347,12 +881,74 @@ fn read_http_or_rtsp(stream: &mut TcpStream, stop: &AtomicBool) -> Result<(RtspR
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok((req, body))
+    let body: Vec<u8> = plain_buf.drain(..content_len).collect();
+    Ok(Some((req, body)))
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn build_airplay_info_plist(device_name: &str, ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    let device_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+    let safe_name = xml_escape(device_name);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>deviceID</key><string>{device_id}</string>
+  <key>features</key><integer>130367356919</integer>
+  <key>model</key><string>MacBookPro18,1</string>
+  <key>name</key><string>{safe_name}</string>
+  <key>sourceVersion</key><string>220.68</string>
+  <key>statusFlags</key><integer>4</integer>
+  <key>vv</key><integer>2</integer>
+  <key>displays</key>
+  <array>
+    <dict>
+      <key>height</key><integer>1080</integer>
+      <key>width</key><integer>1920</integer>
+      <key>refreshRate</key><real>60.0</real>
+      <key>overscanned</key><false/>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn build_playback_info_plist() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>readyToPlay</key><true/>
+  <key>rate</key><real>1.0</real>
+  <key>duration</key><real>0.0</real>
+  <key>position</key><real>0.0</real>
+</dict>
+</plist>
+"#
+    .to_string()
 }
 
 fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // Connect to an RFC 1918 LAN target without sending packets to query local route IP.
     sock.connect(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 80))
         .ok()?;
     match sock.local_addr().ok()?.ip() {
@@ -449,7 +1045,6 @@ impl MdnsResponder {
             }
         }
         if should_reply {
-            // RFC 6762 §6: rate-limit multicast responses to at most 1 per second.
             let throttled = self
                 .last_reply
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
@@ -462,8 +1057,6 @@ impl MdnsResponder {
 }
 
 fn open_mdns_socket(lan_ip: Ipv4Addr) -> Option<UdpSocket> {
-    // Prefer binding UDP 5353 so we receive & answer live iPhone mDNS PTR queries.
-    // Only join multicast when bound to 5353; ephemeral fallback is outbound-only.
     let (sock, on_mdns_port) =
         match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT)) {
             Ok(s) => (s, true),
@@ -522,6 +1115,62 @@ mod tests {
             AirPlayClient::send_legacy_play(Ipv4Addr::LOCALHOST, port, "http://192.168.1.5/v.mp4")
                 .unwrap();
         assert_eq!(denied.status_code, 403);
+
+        srv.shutdown();
+    }
+
+    #[test]
+    fn airplay2_client_hap_pairs_and_pushes_encrypted_photo_to_receiver() {
+        let mut srv =
+            ReceiverServer::start(0, ReceiverMode::CurrentNetwork, "RenkuOS-AirPlay".into())
+                .unwrap();
+        let port = srv.port;
+
+        // 1. GET /info returns valid Apple XML plist with MacBookPro18,1
+        let info = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port).unwrap();
+        assert_eq!(info.status_code, 200);
+        let plist = String::from_utf8_lossy(&info.body);
+        assert!(plist.contains("<plist"), "plist={plist}");
+        assert!(plist.contains("MacBookPro18,1"), "plist={plist}");
+
+        // 2. Full HAP Transient Pairing (M1-M4 SRP-6a + ChaCha20-Poly1305)
+        let mut client =
+            AirPlayClient::connect_hap_transient(Ipv4Addr::LOCALHOST, port, None).unwrap();
+        assert!(client.is_encrypted());
+
+        // 3. Encrypted OPTIONS *
+        let opt = client.send_options().unwrap();
+        assert_eq!(opt.status_code, 200);
+
+        // 4. Encrypted PUT /photo with a real JPEG
+        let fake_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        let photo_resp = client.send_photo(&fake_jpg).unwrap();
+        assert_eq!(photo_resp.status_code, 200);
+
+        // 5. Encrypted POST /stop
+        let stop_resp = client.send_stop().unwrap();
+        assert_eq!(stop_resp.status_code, 200);
+
+        let mut got_photo = false;
+        let mut got_stop = false;
+        for _ in 0..30 {
+            while let Some(ev) = srv.try_recv_event() {
+                match ev {
+                    ReceiverEvent::PhotoReceived { image_bytes, .. } => {
+                        assert_eq!(image_bytes, fake_jpg);
+                        got_photo = true;
+                    }
+                    ReceiverEvent::Stopped { .. } => got_stop = true,
+                    _ => {}
+                }
+            }
+            if got_photo && got_stop {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_photo, "expected ReceiverEvent::PhotoReceived");
+        assert!(got_stop, "expected ReceiverEvent::Stopped");
 
         srv.shutdown();
     }

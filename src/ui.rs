@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    Context, FocusHandle, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, RenderImage, ScrollDelta,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    px, rgb,
 };
+use std::sync::Arc;
 use renku_cast::airplay_client::AirPlayClient;
 use renku_cast::castv2_client::CastV2Client;
 use renku_cast::i18n::Catalog;
@@ -55,6 +57,7 @@ pub struct CastView {
     session_worker: Option<thread::JoinHandle<()>>,
     receiver: ReceiverState,
     receiver_server: Option<ReceiverServer>,
+    received_image: Option<Arc<RenderImage>>,
     _receiver_poll_task: Option<gpui::Task<()>>,
     banner: Option<(String, bool, Instant)>,
 }
@@ -119,6 +122,7 @@ impl CastView {
             session_worker: None,
             receiver,
             receiver_server: None,
+            received_image: None,
             _receiver_poll_task: None,
             banner: None,
         };
@@ -277,6 +281,7 @@ impl CastView {
         self.receiver.set_mode(next);
         if next == ReceiverMode::Off {
             self._receiver_poll_task = None;
+            self.received_image = None;
             if let Some(mut srv) = self.receiver_server.take() {
                 srv.shutdown();
             }
@@ -310,9 +315,37 @@ impl CastView {
                                     std::iter::from_fn(|| srv.try_recv_event()).collect()
                                 };
                                 let changed = !events.is_empty();
+                                let mut latest_photo: Option<(Ipv4Addr, Vec<u8>)> = None;
                                 for ev in events {
                                     match ev {
                                         ReceiverEvent::Listening { .. } => {}
+                                        ReceiverEvent::PinPrompt { .. } => {
+                                            view.set_banner(
+                                                view.tr("Pairing requested — enter PIN shown above"),
+                                                false,
+                                            );
+                                        }
+                                        ReceiverEvent::PhotoReceived {
+                                            peer_ip,
+                                            image_bytes,
+                                        } => {
+                                            if view.receiver.mode == ReceiverMode::AskFirst
+                                                && view
+                                                    .receiver
+                                                    .active_session
+                                                    .as_ref()
+                                                    .is_none_or(|s| s.peer_ip != peer_ip)
+                                            {
+                                                view.receiver.pending_consent =
+                                                    Some(ConsentRequest {
+                                                        sender_name: format!("{peer_ip}"),
+                                                        sender_ip: peer_ip,
+                                                        protocol: CastProtocol::AirPlay,
+                                                    });
+                                            } else {
+                                                latest_photo = Some((peer_ip, image_bytes));
+                                            }
+                                        }
                                         ReceiverEvent::PlayRequested { peer_ip, url } => {
                                             if view.receiver.mode == ReceiverMode::AskFirst {
                                                 view.receiver.pending_consent =
@@ -335,12 +368,44 @@ impl CastView {
                                             }
                                         }
                                         ReceiverEvent::Stopped { .. } => {
+                                            latest_photo = None;
                                             view.receiver.active_session = None;
+                                            view.received_image = None;
+                                        }
+                                        ReceiverEvent::FairPlayUnsupported { .. } => {
+                                            view.set_banner(
+                                                view.tr("iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead."),
+                                                true,
+                                            );
                                         }
                                         ReceiverEvent::Rejected { reason, .. } => {
                                             view.set_banner(reason, true);
                                         }
                                     }
+                                }
+                                if let Some((peer_ip, bytes)) = latest_photo {
+                                    cx.spawn(async move |this, cx| {
+                                        let decoded = cx
+                                            .background_executor()
+                                            .spawn(async move { decode_to_render_image(&bytes) })
+                                            .await;
+                                        if let Some(frame) = decoded {
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.received_image = Some(frame);
+                                                v.receiver.active_session = Some(ActiveSession {
+                                                    peer_name: format!("{peer_ip}"),
+                                                    peer_ip,
+                                                    protocol: CastProtocol::AirPlay,
+                                                    media_title: "AirPlay".into(),
+                                                    volume_pct: 80,
+                                                    paused: false,
+                                                    is_receiving: true,
+                                                });
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
                                 }
                                 if changed {
                                     cx.notify();
@@ -1173,12 +1238,18 @@ impl CastView {
                     )
             }))
             .children(is_enabled.then(|| {
+                let preview = self.received_image.clone();
                 div()
                     .flex_1()
+                    .min_h(px(120.0))
                     .w_full()
-                    .p(px(16.0))
+                    .p(px(if preview.is_some() { 4.0 } else { 16.0 }))
                     .rounded(px(10.0))
-                    .bg(rgb(pal.surface))
+                    .bg(rgb(if preview.is_some() {
+                        0x0E1014
+                    } else {
+                        pal.surface
+                    }))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .flex()
@@ -1186,9 +1257,18 @@ impl CastView {
                     .justify_center()
                     .text_xs()
                     .text_color(rgb(pal.muted))
-                    .child(match active {
-                        Some(ref s) => format!("{} — {}", s.peer_name, s.media_title),
-                        None => self.tr("Waiting for a device to connect…"),
+                    .child(if let Some(frame) = preview {
+                        img(ImageSource::Render(frame))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .child(match active {
+                                Some(ref s) => format!("{} — {}", s.peer_name, s.media_title),
+                                None => self.tr("Waiting for a device to connect…"),
+                            })
+                            .into_any_element()
                     })
             }))
     }
@@ -1198,6 +1278,33 @@ impl Drop for CastView {
     fn drop(&mut self) {
         self.disconnect_active_session_sync();
     }
+}
+
+fn decode_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let max_dim = 1024u32;
+    let resized = if decoded.width() > max_dim || decoded.height() > max_dim {
+        decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut bgra = rgba.into_raw();
+    for px_chunk in bgra.as_chunks_mut::<4>().0 {
+        px_chunk.swap(0, 2);
+    }
+    let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
+    let frame = image::Frame::new(buf);
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
 }
 
 fn open_real_cast_session(

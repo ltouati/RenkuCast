@@ -17,6 +17,7 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 gpui = { version = "0.3.0", default-features = false }
 gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
 hkdf = { version = "0.12", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
 num-bigint = { version = "0.4", default-features = false }
 renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
@@ -27,3 +28,4 @@ rustls-rustcrypto = "0.0.2-alpha"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = { version = "0.10", default-features = false }
+smallvec = "1.15"

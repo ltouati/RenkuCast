@@ -249,6 +249,113 @@ pub fn verify_srp_server_proof(expected_m2: &[u8; 64], actual_m2: &[u8]) -> bool
     constant_time_eq(expected_m2, actual_m2)
 }
 
+/// Server-side SRP-6a handshake state for HAP `/pair-setup` (M1–M4).
+pub struct SrpServerSession {
+    username: String,
+    salt: [u8; 16],
+    v: BigUint,
+    b_priv: BigUint,
+    pub_b: Vec<u8>,
+    pub_b_padded: Vec<u8>,
+}
+
+impl SrpServerSession {
+    /// Generates a fresh CSPRNG salt and server ephemeral keypair `(b, B)` for M2.
+    pub fn start(username: &str, password: &str) -> Result<Self, String> {
+        let salt: [u8; 16] = csprng_bytes()?;
+        let b_raw: [u8; 32] = csprng_bytes()?;
+        let n = srp_n();
+        let g = BigUint::from(5u32);
+        let b_priv = BigUint::from_bytes_be(&b_raw);
+        if b_priv == BigUint::from(0u32) {
+            return Err("degenerate SRP server private key".into());
+        }
+        let user_pass = format!("{username}:{password}");
+        let inner = sha512_concat(&[user_pass.as_bytes()]);
+        let x = BigUint::from_bytes_be(&sha512_concat(&[&salt, &inner]));
+        let v = g.modpow(&x, &n);
+
+        let n_bytes = pad_biguint(&n, SRP_3072_BYTES);
+        let g_padded = pad_biguint(&g, SRP_3072_BYTES);
+        let k = BigUint::from_bytes_be(&sha512_concat(&[&n_bytes, &g_padded]));
+        let pub_b_big = ((&k * &v) + g.modpow(&b_priv, &n)) % &n;
+        if pub_b_big == BigUint::from(0u32) {
+            return Err("degenerate SRP server public key".into());
+        }
+        let pub_b_padded = pad_biguint(&pub_b_big, SRP_3072_BYTES);
+        let pub_b = pub_b_big.to_bytes_be();
+
+        Ok(Self {
+            username: username.to_string(),
+            salt,
+            v,
+            b_priv,
+            pub_b,
+            pub_b_padded,
+        })
+    }
+
+    pub fn salt(&self) -> &[u8; 16] {
+        &self.salt
+    }
+
+    pub fn public_b(&self) -> &[u8] {
+        &self.pub_b
+    }
+
+    /// Consumes the session to verify client M3 `(A, M1)` and derive
+    /// `(server_m2, session_key)` for M4.
+    pub fn verify_client(
+        self,
+        client_a: &[u8],
+        client_m1: &[u8],
+    ) -> Result<([u8; 64], [u8; 64]), String> {
+        if client_a.is_empty() || client_a.len() > SRP_3072_BYTES || client_m1.len() != 64 {
+            return Err("invalid SRP client public key or proof length".into());
+        }
+        let n = srp_n();
+        let zero = BigUint::from(0u32);
+        let a_big = BigUint::from_bytes_be(client_a);
+        if a_big >= n || (&a_big % &n) == zero {
+            return Err("invalid SRP client public key (A >= N or A mod N == 0)".into());
+        }
+        let a_padded = pad_biguint(&a_big, SRP_3072_BYTES);
+        let a_trim = a_big.to_bytes_be();
+        let u = BigUint::from_bytes_be(&sha512_concat(&[&a_padded, &self.pub_b_padded]));
+        if u == zero {
+            return Err("degenerate SRP scrambling parameter u == 0".into());
+        }
+
+        let s_server = ((&a_big * self.v.modpow(&u, &n)) % &n).modpow(&self.b_priv, &n);
+        if s_server == zero {
+            return Err("degenerate SRP shared secret (S == 0)".into());
+        }
+        let session_key = sha512_concat(&[&s_server.to_bytes_be()]);
+
+        let n_bytes = pad_biguint(&n, SRP_3072_BYTES);
+        let h_n = sha512_concat(&[&n_bytes]);
+        let h_g = sha512_concat(&[&[5u8]]);
+        let mut h_ng = [0u8; 64];
+        for i in 0..64 {
+            h_ng[i] = h_n[i] ^ h_g[i];
+        }
+        let h_user = sha512_concat(&[self.username.as_bytes()]);
+        let expected_m1 = sha512_concat(&[
+            &h_ng,
+            &h_user,
+            &self.salt,
+            &a_trim,
+            &self.pub_b,
+            &session_key,
+        ]);
+        if !constant_time_eq(&expected_m1, client_m1) {
+            return Err("SRP client proof M1 mismatch".into());
+        }
+        let server_m2 = sha512_concat(&[&a_trim, client_m1, &session_key]);
+        Ok((server_m2, session_key))
+    }
+}
+
 /// Encrypted HAP RTSP transport using ChaCha20-Poly1305 with 1024-byte blocks.
 pub struct HapCipher {
     write_cipher: ChaCha20Poly1305,
@@ -429,6 +536,25 @@ mod tests {
     fn srp6a_succeeds_with_matching_pin_and_rejects_wrong_pin() {
         assert!(mock_srp_server_roundtrip("3939", "3939").unwrap());
         assert!(!mock_srp_server_roundtrip("3939", "0000").unwrap());
+
+        // Verify production SrpServerSession against srp_client_step
+        let srv = SrpServerSession::start("Pair-Setup", "3939").unwrap();
+        let cli = srp_client_step(srv.salt(), srv.public_b(), "Pair-Setup", "3939", &[0x22u8; 32])
+            .unwrap();
+        let (m2, key) = srv.verify_client(&cli.public_a, &cli.proof_m1).unwrap();
+        assert!(verify_srp_server_proof(&cli.expected_m2, &m2));
+        assert!(constant_time_eq(&key, &cli.session_key));
+
+        let srv_bad = SrpServerSession::start("Pair-Setup", "3939").unwrap();
+        let cli_bad = srp_client_step(
+            srv_bad.salt(),
+            srv_bad.public_b(),
+            "Pair-Setup",
+            "9999",
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        assert!(srv_bad.verify_client(&cli_bad.public_a, &cli_bad.proof_m1).is_err());
     }
 
     #[test]

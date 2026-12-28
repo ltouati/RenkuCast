@@ -25,3 +25,5 @@ Incoming Cast Request	Cast		Incoming Cast Request
 Decline	Cast		Decline
 Accept	Cast		Accept
 Waiting for a device to connect…	Cast		Waiting for a device to connect…
+Pairing requested — enter PIN shown above	Cast		Pairing requested — enter PIN shown above
+iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.

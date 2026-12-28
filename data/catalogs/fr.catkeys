@@ -25,3 +25,5 @@ Incoming Cast Request	Cast		Demande de diffusion
 Decline	Cast		Refuser
 Accept	Cast		Accepter
 Waiting for a device to connect…	Cast		En attente d’un appareil…
+Pairing requested — enter PIN shown above	Cast		Jumelage demandé — saisissez le code PIN affiché ci-dessus
+iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		La recopie d’écran iPhone requiert Apple FairPlay. Diffusez des photos, vidéos ou un écran RenkuOS.
