@@ -7,15 +7,25 @@ use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
+use renku_cast::airplay_client::AirPlayClient;
+use renku_cast::castv2_client::CastV2Client;
+use renku_cast::i18n::Catalog;
 use renku_cast::mdns::{CastProtocol, DiscoveredDevice, discover_lan_devices};
 use renku_cast::receiver::{
     ActiveSession, ConsentRequest, ReceiverMode, ReceiverState, is_lan_ipv4,
 };
-use renku_cast::i18n::Catalog;
+use renku_cast::receiver_server::{ReceiverEvent, ReceiverServer};
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use std::net::Ipv4Addr;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
+
+enum SenderCmd {
+    SetVolume(f32),
+    Stop,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastTab {
@@ -29,10 +39,15 @@ pub struct CastView {
     catalog: Catalog,
     active_tab: CastTab,
     scanning: bool,
+    connecting: bool,
+    connect_gen: u64,
     devices: Vec<DiscoveredDevice>,
     selected_device: Option<usize>,
     sender_session: Option<ActiveSession>,
+    session_cmd_tx: Option<mpsc::Sender<SenderCmd>>,
     receiver: ReceiverState,
+    receiver_server: Option<ReceiverServer>,
+    _receiver_poll_task: Option<gpui::Task<()>>,
     toast: Option<(String, Instant)>,
 }
 
@@ -93,10 +108,15 @@ impl CastView {
             catalog,
             active_tab: initial_tab,
             scanning: false,
+            connecting: false,
+            connect_gen: 0,
             devices,
             selected_device,
             sender_session: None,
+            session_cmd_tx: None,
             receiver,
+            receiver_server: None,
+            _receiver_poll_task: None,
             toast: None,
         };
         if !demo_mode {
@@ -123,7 +143,7 @@ impl CastView {
                 view.scanning = false;
                 if !found.is_empty() {
                     view.devices = found;
-                    if view.selected_device.is_none() {
+                    if view.selected_device.is_none_or(|i| i >= view.devices.len()) {
                         view.selected_device = Some(0);
                     }
                 }
@@ -134,7 +154,10 @@ impl CastView {
         .detach();
     }
 
-    fn connect_selected(&mut self, media_title: &str) {
+    fn connect_selected(&mut self, media_title: &str, cx: &mut Context<Self>) {
+        if self.connecting {
+            return;
+        }
         let Some(idx) = self.selected_device else {
             self.set_toast("Select a device first");
             return;
@@ -146,16 +169,161 @@ impl CastView {
             self.set_toast("Refused: target device is not on a private LAN");
             return;
         }
-        self.sender_session = Some(ActiveSession {
-            peer_name: dev.name.clone(),
-            peer_ip: dev.ip,
-            protocol: dev.protocol,
-            media_title: media_title.to_string(),
-            volume_pct: 80,
-            paused: false,
-            is_receiving: false,
-        });
-        self.set_toast(format!("Casting to {} ({})", dev.name, dev.protocol.label()));
+        self.disconnect_active_session();
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        let gen_id = self.connect_gen;
+        self.connecting = true;
+        self.set_toast(format!(
+            "Connecting to {} ({})…",
+            dev.name,
+            dev.protocol.label()
+        ));
+        let title = media_title.to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let dev_bg = dev.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { open_real_cast_session(&dev_bg) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.connect_gen != gen_id {
+                    if let Ok((tx, _)) = result {
+                        let _ = tx.send(SenderCmd::Stop);
+                    }
+                    return;
+                }
+                view.connecting = false;
+                match result {
+                    Ok((cmd_tx, detail)) => {
+                        view.session_cmd_tx = Some(cmd_tx);
+                        view.sender_session = Some(ActiveSession {
+                            peer_name: dev.name.clone(),
+                            peer_ip: dev.ip,
+                            protocol: dev.protocol,
+                            media_title: format!("{title} • {detail}"),
+                            volume_pct: 80,
+                            paused: false,
+                            is_receiving: false,
+                        });
+                        view.set_toast(format!("Connected to {} — {detail}", dev.name));
+                    }
+                    Err(err) => {
+                        view.set_toast(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect_active_session(&mut self) {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        self.connecting = false;
+        if let Some(tx) = self.session_cmd_tx.take() {
+            let _ = tx.send(SenderCmd::Stop);
+        }
+        self.sender_session = None;
+    }
+
+    fn set_receiver_mode(&mut self, next: ReceiverMode, cx: &mut Context<Self>) {
+        self.receiver.set_mode(next);
+        if next == ReceiverMode::Off {
+            self._receiver_poll_task = None;
+            if let Some(mut srv) = self.receiver_server.take() {
+                srv.shutdown();
+            }
+            self.set_toast("Receiver stopped");
+            return;
+        }
+        if let Some(srv) = &self.receiver_server {
+            srv.set_mode(next);
+            self.set_toast(format!(
+                "Receiver listening on port {} ({})",
+                srv.port,
+                next.label()
+            ));
+            return;
+        }
+        let started = ReceiverServer::start(7000, next, "RenkuOS".into())
+            .or_else(|_| ReceiverServer::start(0, next, "RenkuOS".into()));
+        match started {
+            Ok(srv) => {
+                let port = srv.port;
+                self.receiver_server = Some(srv);
+                self.set_toast(format!("Receiver active on port {port} ({})", next.label()));
+                self._receiver_poll_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let keep = this
+                            .update(cx, |view, cx| {
+                                let events: Vec<ReceiverEvent> = {
+                                    let Some(srv) = &view.receiver_server else {
+                                        return false;
+                                    };
+                                    std::iter::from_fn(|| srv.try_recv_event()).collect()
+                                };
+                                let changed = !events.is_empty();
+                                for ev in events {
+                                    match ev {
+                                        ReceiverEvent::Listening { port } => {
+                                            view.set_toast(format!("Receiver listening on :{port}"));
+                                        }
+                                        ReceiverEvent::PlayRequested { peer_ip, url } => {
+                                            if view.receiver.mode == ReceiverMode::AskFirst {
+                                                view.receiver.pending_consent =
+                                                    Some(ConsentRequest {
+                                                        sender_name: format!("LAN Peer ({peer_ip})"),
+                                                        sender_ip: peer_ip,
+                                                        protocol: CastProtocol::AirPlay,
+                                                    });
+                                            } else {
+                                                view.receiver.active_session =
+                                                    Some(ActiveSession {
+                                                        peer_name: format!("{peer_ip}"),
+                                                        peer_ip,
+                                                        protocol: CastProtocol::AirPlay,
+                                                        media_title: url,
+                                                        volume_pct: 80,
+                                                        paused: false,
+                                                        is_receiving: true,
+                                                    });
+                                            }
+                                            view.set_toast(format!("Incoming cast from {peer_ip}"));
+                                        }
+                                        ReceiverEvent::Stopped { peer_ip } => {
+                                            view.receiver.active_session = None;
+                                            view.set_toast(format!("Cast stopped by {peer_ip}"));
+                                        }
+                                        ReceiverEvent::Rejected { peer_ip, reason } => {
+                                            view.set_toast(format!(
+                                                "Refused {peer_ip}: {reason}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(err) => {
+                self.receiver.set_mode(ReceiverMode::Off);
+                self.set_toast(format!("Receiver failed to start: {err}"));
+            }
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -521,8 +689,7 @@ impl CastView {
                             .cursor_pointer()
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_selected("Mirroring Display");
-                                cx.notify();
+                                this.connect_selected("Mirroring Display", cx);
                             }))
                             .child("Mirror Screen"),
                     )
@@ -539,8 +706,7 @@ impl CastView {
                             .cursor_pointer()
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_selected("Streaming System Audio");
-                                cx.notify();
+                                this.connect_selected("Streaming System Audio", cx);
                             }))
                             .child("Stream Audio"),
                     ),
@@ -572,20 +738,74 @@ impl CastView {
                     )
                     .child(
                         div()
-                            .id("btn-disconnect")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.danger))
-                            .text_color(rgb(0xFFFFFF))
-                            .cursor_pointer()
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sender_session = None;
-                                this.set_toast("Disconnected cast session");
-                                cx.notify();
-                            }))
-                            .child("Disconnect"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("btn-vol-down")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.surface))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(sess) = &mut this.sender_session {
+                                            sess.volume_pct = sess.volume_pct.saturating_sub(10);
+                                            if let Some(tx) = &this.session_cmd_tx {
+                                                let _ = tx.send(SenderCmd::SetVolume(
+                                                    sess.volume_pct as f32 / 100.0,
+                                                ));
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Vol −"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-vol-up")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.surface))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(sess) = &mut this.sender_session {
+                                            sess.volume_pct = (sess.volume_pct + 10).min(100);
+                                            if let Some(tx) = &this.session_cmd_tx {
+                                                let _ = tx.send(SenderCmd::SetVolume(
+                                                    sess.volume_pct as f32 / 100.0,
+                                                ));
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Vol +"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-disconnect")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.danger))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.disconnect_active_session();
+                                        this.set_toast("Disconnected cast session");
+                                        cx.notify();
+                                    }))
+                                    .child("Disconnect"),
+                            ),
                     )
                     .animated("active-session-card", Motion::ease_out(ms(160)))
                     .transition(true, Transition::opacity_from(0.5))
@@ -646,7 +866,7 @@ impl CastView {
                                     .text_xs()
                                     .text_color(rgb(if active_m { 0xFFFFFF } else { pal.text }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.receiver.set_mode(m);
+                                        this.set_receiver_mode(m, cx);
                                         cx.notify();
                                     }))
                                     .child(m.label())
@@ -812,5 +1032,57 @@ impl CastView {
                             .child("Advertising _airplay._tcp & _googlecast._tcp when enabled"),
                     ),
             )
+    }
+}
+
+impl Drop for CastView {
+    fn drop(&mut self) {
+        self.disconnect_active_session();
+    }
+}
+
+fn open_real_cast_session(dev: &DiscoveredDevice) -> Result<(mpsc::Sender<SenderCmd>, String), String> {
+    match dev.protocol {
+        CastProtocol::GoogleCast => {
+            let mut client = CastV2Client::connect(dev.ip, dev.port)?;
+            let _ = client.get_status();
+            let (tx, rx) = mpsc::channel::<SenderCmd>();
+            thread::spawn(move || {
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(SenderCmd::SetVolume(v)) => {
+                            let _ = client.set_volume(v);
+                        }
+                        Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let _ = client.stop_active_app();
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if client.keepalive_tick().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Ok((tx, "CastV2 TLS connected".into()))
+        }
+        CastProtocol::AirPlay | CastProtocol::RaopAudio => {
+            let mut client = AirPlayClient::connect_hap_transient(dev.ip, dev.port, None)?;
+            let _ = client.send_options();
+            let (tx, rx) = mpsc::channel::<SenderCmd>();
+            thread::spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SenderCmd::SetVolume(_) => {}
+                        SenderCmd::Stop => {
+                            let _ = client.send_stop();
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok((tx, "AirPlay 2 HAP encrypted".into()))
+        }
     }
 }

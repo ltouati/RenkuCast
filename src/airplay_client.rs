@@ -1,0 +1,400 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure-Rust AirPlay 2 RTSP client with HAP Transient Pairing (`X-Apple-HKP: 3`)
+//! and encrypted ChaCha20-Poly1305 control channel.
+
+#![forbid(unsafe_code)]
+
+use crate::airplay::RtspRequest;
+use crate::hap::{
+    HAP_FLAG_TRANSIENT, HapCipher, TLV_ERROR, TLV_FLAGS, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
+    TLV_SALT, TLV_STATE, csprng_bytes, srp_client_step, tlv8_decode, tlv8_encode, tlv8_find,
+    verify_srp_server_proof,
+};
+use crate::receiver::is_lan_ipv4;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::time::{Duration, Instant};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RTSP_RESP_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct RtspResponse {
+    pub status_code: u16,
+    pub status_line: String,
+    pub body: Vec<u8>,
+}
+
+pub struct AirPlayClient {
+    stream: TcpStream,
+    cseq: u32,
+    cipher: Option<HapCipher>,
+    read_buf: Vec<u8>,
+    pub peer_ip: Ipv4Addr,
+    pub peer_port: u16,
+}
+
+impl AirPlayClient {
+    /// Probes `GET /info RTSP/1.0` on a LAN AirPlay receiver.
+    pub fn probe_info(ip: Ipv4Addr, port: u16) -> Result<RtspResponse, String> {
+        if !is_lan_ipv4(ip) {
+            return Err("refused: target IP is not on a private LAN".into());
+        }
+        let mut stream = connect_tcp(ip, port)?;
+        let req = "GET /info RTSP/1.0\r\nCSeq: 1\r\nX-Apple-ProtocolVersion: 1\r\nUser-Agent: AirPlay/320.20\r\n\r\n";
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("RTSP /info write failed: {e}"))?;
+        let mut buf = Vec::with_capacity(1024);
+        read_rtsp_response(&mut stream, &mut buf)
+    }
+
+    /// Connects to an AirPlay 2 receiver and performs HAP Transient Pairing
+    /// (`X-Apple-HKP: 3`, M1–M4 SRP-6a with PIN `"3939"` or user-supplied PIN),
+    /// upgrading the TCP connection to an encrypted `HapCipher` RTSP channel.
+    pub fn connect_hap_transient(
+        ip: Ipv4Addr,
+        port: u16,
+        pin: Option<&str>,
+    ) -> Result<Self, String> {
+        if !is_lan_ipv4(ip) {
+            return Err("refused: target IP is not on a private LAN".into());
+        }
+        let mut client = Self {
+            stream: connect_tcp(ip, port)?,
+            cseq: 0,
+            cipher: None,
+            read_buf: Vec::with_capacity(1024),
+            peer_ip: ip,
+            peer_port: port,
+        };
+
+        // M1: Method=0 (Pair-Setup), State=1, Flags=Transient (0x10)
+        let flags_le = HAP_FLAG_TRANSIENT.to_le_bytes();
+        let m1_body = tlv8_encode(&[
+            (TLV_METHOD, &[0x00]),
+            (TLV_STATE, &[0x01]),
+            (TLV_FLAGS, &flags_le),
+        ]);
+        let m2 = client.send_raw_rtsp(
+            "POST",
+            "/pair-setup",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("X-Apple-HKP", "3"),
+            ],
+            &m1_body,
+        )?;
+        if m2.status_code == 403 {
+            return Err(
+                "Receiver refused AirPlay pairing (403 Forbidden). On macOS, set System Settings → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for: Anyone on the Same Network."
+                    .into(),
+            );
+        }
+        if m2.status_code != 200 {
+            return Err(format!("AirPlay /pair-setup M1 failed: {}", m2.status_line));
+        }
+
+        let m2_tlv = tlv8_decode(&m2.body)?;
+        if let Some(err) = tlv8_find(&m2_tlv, TLV_ERROR) {
+            return Err(format!("AirPlay M2 returned HAP error {:02x?}", err));
+        }
+        let salt = tlv8_find(&m2_tlv, TLV_SALT).ok_or("AirPlay M2 missing SRP salt")?;
+        let server_b =
+            tlv8_find(&m2_tlv, TLV_PUBLIC_KEY).ok_or("AirPlay M2 missing SRP public key")?;
+
+        let priv_a: [u8; 32] = csprng_bytes()?;
+        let effective_pin = pin.filter(|p| !p.is_empty()).unwrap_or("3939");
+        let srp = srp_client_step(salt, server_b, "Pair-Setup", effective_pin, &priv_a)?;
+
+        // M3: State=3, PublicKey=A, Proof=M1
+        let m3_body = tlv8_encode(&[
+            (TLV_STATE, &[0x03]),
+            (TLV_PUBLIC_KEY, &srp.public_a),
+            (TLV_PROOF, &srp.proof_m1),
+        ]);
+        let m4 = client.send_raw_rtsp(
+            "POST",
+            "/pair-setup",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("X-Apple-HKP", "3"),
+            ],
+            &m3_body,
+        )?;
+        if m4.status_code != 200 {
+            return Err(format!("AirPlay /pair-setup M3 failed: {}", m4.status_line));
+        }
+        let m4_tlv = tlv8_decode(&m4.body)?;
+        if let Some(err) = tlv8_find(&m4_tlv, TLV_ERROR) {
+            return Err(format!("AirPlay M4 auth rejected (HAP error {:02x?})", err));
+        }
+        let server_m2 =
+            tlv8_find(&m4_tlv, TLV_PROOF).ok_or("AirPlay M4 missing server proof M2")?;
+        if !verify_srp_server_proof(&srp.expected_m2, server_m2) {
+            return Err("AirPlay M4 server proof verification failed".into());
+        }
+
+        client.cipher = Some(HapCipher::from_srp_session_key(&srp.session_key)?);
+        Ok(client)
+    }
+
+    /// Sends a plain HTTP/1.1 `POST /play` for legacy AirPlay 1 / RenkuCast Receiver targets.
+    pub fn send_legacy_play(ip: Ipv4Addr, port: u16, url: &str) -> Result<RtspResponse, String> {
+        if !is_lan_ipv4(ip) {
+            return Err("refused: target IP is not on a private LAN".into());
+        }
+        let req = RtspRequest::build_play_request(url, 0.0)?;
+        let mut stream = connect_tcp(ip, port)?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("AirPlay /play write failed: {e}"))?;
+        let mut buf = Vec::with_capacity(512);
+        read_rtsp_response(&mut stream, &mut buf)
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    pub fn send_options(&mut self) -> Result<RtspResponse, String> {
+        self.send_rtsp("OPTIONS", "*", &[], &[])
+    }
+
+    pub fn send_play(&mut self, url: &str, start_pos: f32) -> Result<RtspResponse, String> {
+        // Validate URL safety via RtspRequest::build_play_request
+        let _ = RtspRequest::build_play_request(url, start_pos)?;
+        let body = format!("Content-Location: {url}\nStart-Position: {start_pos:.3}\n");
+        self.send_rtsp(
+            "POST",
+            "/play",
+            &[("Content-Type", "text/parameters")],
+            body.as_bytes(),
+        )
+    }
+
+    pub fn send_stop(&mut self) -> Result<RtspResponse, String> {
+        self.send_rtsp("POST", "/stop", &[], &[])
+    }
+
+    pub fn send_rate(&mut self, playing: bool) -> Result<RtspResponse, String> {
+        let uri = if playing {
+            "/rate?value=1.000000"
+        } else {
+            "/rate?value=0.000000"
+        };
+        self.send_rtsp("POST", uri, &[], &[])
+    }
+
+    pub fn send_rtsp(
+        &mut self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RtspResponse, String> {
+        if let Some(cipher) = self.cipher.as_mut() {
+            self.cseq += 1;
+            let raw = format_rtsp(method, uri, self.cseq, headers, body)?;
+            let wire = cipher.encrypt_blocks(&raw)?;
+            self.stream
+                .write_all(&wire)
+                .map_err(|e| format!("encrypted RTSP write failed: {e}"))?;
+            read_encrypted_rtsp_response(&mut self.stream, cipher, &mut self.read_buf)
+        } else {
+            self.send_raw_rtsp(method, uri, headers, body)
+        }
+    }
+
+    fn send_raw_rtsp(
+        &mut self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RtspResponse, String> {
+        self.cseq += 1;
+        let raw = format_rtsp(method, uri, self.cseq, headers, body)?;
+        self.stream
+            .write_all(&raw)
+            .map_err(|e| format!("RTSP write failed: {e}"))?;
+        read_rtsp_response(&mut self.stream, &mut self.read_buf)
+    }
+}
+
+fn connect_tcp(ip: Ipv4Addr, port: u16) -> Result<TcpStream, String> {
+    let addr = SocketAddrV4::new(ip, port);
+    let stream = TcpStream::connect_timeout(&addr.into(), CONNECT_TIMEOUT)
+        .map_err(|e| format!("TCP connect {addr} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    Ok(stream)
+}
+
+fn has_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn format_rtsp(
+    method: &str,
+    uri: &str,
+    cseq: u32,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    if method.is_empty() || uri.is_empty() || has_ctl(method) || has_ctl(uri) {
+        return Err("illegal control character in RTSP request line".into());
+    }
+    let mut out = format!("{method} {uri} RTSP/1.0\r\nCSeq: {cseq}\r\nUser-Agent: AirPlay/320.20\r\n");
+    for (k, v) in headers {
+        if k.is_empty() || has_ctl(k) || has_ctl(v) {
+            return Err("illegal control character in RTSP header".into());
+        }
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(body);
+    Ok(bytes)
+}
+
+fn parse_rtsp_response(buf: &[u8]) -> Result<Option<(RtspResponse, usize)>, String> {
+    let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let header_str = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| "non-UTF-8 RTSP response")?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().unwrap_or_default().to_string();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed RTSP status line: {status_line}"))?;
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("Content-Length")
+        {
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "invalid Content-Length")?;
+            if let Some(prev) = content_len
+                && prev != parsed
+            {
+                return Err("conflicting duplicate Content-Length headers".into());
+            }
+            content_len = Some(parsed);
+        }
+    }
+    let total = hdr_end
+        .checked_add(4)
+        .and_then(|v| v.checked_add(content_len.unwrap_or(0)))
+        .ok_or("RTSP Content-Length overflow")?;
+    if total > MAX_RTSP_RESP_BYTES {
+        return Err("RTSP response exceeds 64 KiB cap".into());
+    }
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((
+        RtspResponse {
+            status_code,
+            status_line,
+            body: buf[hdr_end + 4..total].to_vec(),
+        },
+        total,
+    )))
+}
+
+fn read_rtsp_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<RtspResponse, String> {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut tmp = [0u8; 2048];
+    loop {
+        if let Some((resp, consumed)) = parse_rtsp_response(buf)? {
+            buf.drain(..consumed);
+            return Ok(resp);
+        }
+        if Instant::now() >= deadline {
+            return Err("RTSP response timed out".into());
+        }
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|e| format!("RTSP read failed: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF reading RTSP response".into());
+        }
+        if buf.len().saturating_add(n) > MAX_RTSP_RESP_BYTES {
+            return Err("RTSP response exceeds 64 KiB cap".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn read_encrypted_rtsp_response(
+    stream: &mut TcpStream,
+    cipher: &mut HapCipher,
+    plain: &mut Vec<u8>,
+) -> Result<RtspResponse, String> {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        if let Some((resp, consumed)) = parse_rtsp_response(plain)? {
+            plain.drain(..consumed);
+            return Ok(resp);
+        }
+        if Instant::now() >= deadline {
+            return Err("encrypted RTSP response timed out".into());
+        }
+        let mut len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("encrypted RTSP length read failed: {e}"))?;
+        let block_len = u16::from_le_bytes(len_buf) as usize;
+        if block_len == 0 || block_len > crate::hap::HAP_BLOCK_MAX {
+            return Err("invalid encrypted RTSP block length".into());
+        }
+        let mut frame = vec![0u8; 2 + block_len + 16];
+        frame[0..2].copy_from_slice(&len_buf);
+        stream
+            .read_exact(&mut frame[2..])
+            .map_err(|e| format!("encrypted RTSP block read failed: {e}"))?;
+        let dec = cipher.decrypt_blocks(&frame)?;
+        if plain.len().saturating_add(dec.len()) > MAX_RTSP_RESP_BYTES {
+            return Err("encrypted RTSP response exceeds 64 KiB cap".into());
+        }
+        plain.extend_from_slice(&dec);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn rejects_non_lan_target() {
+        let err = AirPlayClient::probe_info(Ipv4Addr::new(8, 8, 8, 8), 7000).unwrap_err();
+        assert!(err.contains("private LAN"));
+    }
+
+    #[test]
+    fn probes_mock_rtsp_info_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let resp = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\nINFO";
+            s.write_all(resp).unwrap();
+        });
+        let resp = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port).unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, b"INFO");
+        handle.join().unwrap();
+    }
+}
