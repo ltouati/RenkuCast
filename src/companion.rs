@@ -21,11 +21,13 @@ use crate::mdns::{
 use crate::receiver::is_lan_ipv4;
 use crate::receiver::ReceiverMode;
 use crate::receiver_server::detect_lan_ipv4;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,7 +35,10 @@ const COMPANION_PATHS: &[&str] = &[
     "/boot/system/bin/uxplay",
     "/boot/home/config/non-packaged/bin/uxplay",
 ];
-const COMPANION_PORT: u16 = 7001;
+const COMPANION_PORT: u16 = 7000;
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 1024;
+const FRAME_CHANNEL_CAP: usize = 2;
 
 /// Returns the path to an installed `uxplay` companion binary, if present.
 pub fn find_companion_binary() -> Option<PathBuf> {
@@ -48,6 +53,8 @@ pub struct CompanionReceiver {
     child: Option<Child>,
     stop: Arc<AtomicBool>,
     announcer: Option<JoinHandle<()>>,
+    frame_worker: Option<JoinHandle<()>>,
+    frame_rx: Receiver<Vec<u8>>,
 }
 
 impl CompanionReceiver {
@@ -79,6 +86,39 @@ impl CompanionReceiver {
         let [a, b, c, d] = lan_ip.octets();
         let mac = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
 
+        let frame_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("failed to bind companion frame listener: {e}"))?;
+        let frame_port = frame_listener
+            .local_addr()
+            .map_err(|e| format!("failed to query companion frame port: {e}"))?
+            .port();
+        let _ = frame_listener.set_nonblocking(true);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(FRAME_CHANNEL_CAP);
+        let stop_frames = Arc::clone(&stop);
+        let frame_worker = thread::spawn(move || {
+            while !stop_frames.load(Ordering::Acquire) {
+                match frame_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        parse_multipart_jpeg_stream(&mut stream, &stop_frames, |jpg| {
+                            let _ = frame_tx.try_send(jpg);
+                        });
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let video_sink = format!(
+            "jpegenc quality=75 ! multipartmux boundary=renku ! tcpclientsink host=127.0.0.1 port={frame_port}"
+        );
+
         let mut cmd = Command::new(binary);
         // `-p` with no argument selects standard AirPlay ports:
         // TCP 7000 (RTSP/AirPlay control), TCP 7100 (mirror video), UDP 6000/6001/7011.
@@ -89,6 +129,8 @@ impl CompanionReceiver {
             .arg("-p")
             .arg("-m")
             .arg(&mac)
+            .arg("-vs")
+            .arg(&video_sink)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -100,14 +142,21 @@ impl CompanionReceiver {
                 cmd.arg("-pin");
             }
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to launch companion receiver: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                let _ = frame_worker.join();
+                return Err(format!("failed to launch companion receiver: {e}"));
+            }
+        };
 
         // Give uxplay a brief window to bind; if it exited immediately, fail cleanly
         // so Cast falls back to its built-in pure-Rust receiver.
         thread::sleep(Duration::from_millis(350));
         if let Ok(Some(status)) = child.try_wait() {
+            stop.store(true, Ordering::Release);
+            let _ = frame_worker.join();
             return Err(format!("companion receiver exited immediately ({status})"));
         }
 
@@ -115,7 +164,6 @@ impl CompanionReceiver {
         // uxplay's Ed25519 public key byte-for-byte (required by iOS Screen Mirroring).
         let live_pk_hex = probe_companion_pk_hex(COMPANION_PORT);
 
-        let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let name_owned = name.to_string();
         let announcer = thread::spawn(move || {
@@ -216,17 +264,145 @@ impl CompanionReceiver {
             child: Some(child),
             stop,
             announcer: Some(announcer),
+            frame_worker: Some(frame_worker),
+            frame_rx,
         })
+    }
+
+    /// Drains queued companion video frames and returns the most recent JPEG.
+    pub fn try_recv_latest_frame(&self) -> Option<Vec<u8>> {
+        let mut latest = None;
+        while let Ok(jpg) = self.frame_rx.try_recv() {
+            latest = Some(jpg);
+        }
+        latest
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.announcer.take() {
-            let _ = h.join();
-        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if let Some(h) = self.announcer.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.frame_worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Reads a single `\n`-terminated header line up to `MAX_HEADER_LINE_BYTES`,
+/// returning `Ok(None)` on EOF or stop signal and `Ok(Some(line))` otherwise.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    out: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    out.clear();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let buf = match reader.fill_buf() {
+            Ok([]) => return Ok(!out.is_empty()),
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(MAX_HEADER_LINE_BYTES.saturating_sub(out.len()));
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(pos + 1);
+            return Ok(true);
+        }
+        let avail = buf.len();
+        let take = avail.min(MAX_HEADER_LINE_BYTES.saturating_sub(out.len()));
+        out.extend_from_slice(&buf[..take]);
+        reader.consume(avail);
+        if out.len() >= MAX_HEADER_LINE_BYTES {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_exact_stoppable<R: Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    buf: &mut [u8],
+) -> std::io::Result<bool> {
+    let mut read_total = 0;
+    while read_total < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match reader.read(&mut buf[read_total..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Parses a `multipartmux boundary=renku` JPEG stream and invokes `on_frame`
+/// for each valid JPEG frame (`<= MAX_FRAME_BYTES`).
+fn parse_multipart_jpeg_stream<R: Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    mut on_frame: impl FnMut(Vec<u8>),
+) {
+    let mut br = BufReader::with_capacity(64 * 1024, reader);
+    let mut line = Vec::with_capacity(128);
+    while !stop.load(Ordering::Acquire) {
+        match read_line_bounded(&mut br, stop, &mut line) {
+            Ok(true) => {}
+            _ => break,
+        }
+        let trimmed = std::str::from_utf8(&line)
+            .unwrap_or("")
+            .trim_end_matches(['\r', '\n']);
+        if !trimmed.starts_with("--renku") {
+            continue;
+        }
+        let mut content_len: Option<usize> = None;
+        loop {
+            match read_line_bounded(&mut br, stop, &mut line) {
+                Ok(true) => {}
+                _ => return,
+            }
+            let h = std::str::from_utf8(&line)
+                .unwrap_or("")
+                .trim_end_matches(['\r', '\n']);
+            if h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse::<usize>().ok();
+            }
+        }
+        if let Some(len) = content_len
+            && (4..=MAX_FRAME_BYTES).contains(&len)
+        {
+            let mut jpg = vec![0u8; len];
+            match read_exact_stoppable(&mut br, stop, &mut jpg) {
+                Ok(true) => {
+                    if jpg[0] == 0xFF && jpg[1] == 0xD8 {
+                        on_frame(jpg);
+                    }
+                }
+                _ => return,
+            }
         }
     }
 }
@@ -270,5 +446,49 @@ mod tests {
             None,
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn uses_standard_airplay_port_7000() {
+        assert_eq!(COMPANION_PORT, 7000);
+    }
+
+    #[test]
+    fn parses_multipart_jpeg_stream_and_rejects_oversized_frame() {
+        let f1 = b"\xff\xd8\xff\xe0frame1\xff\xd9";
+        let f2 = b"\xff\xd8\xff\xe0frame2_longer\xff\xd9";
+        let mut stream = Vec::new();
+        stream.extend_from_slice(
+            format!(
+                "--renku\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                f1.len()
+            )
+            .as_bytes(),
+        );
+        stream.extend_from_slice(f1);
+        stream.extend_from_slice(b"\r\n");
+        // Oversized frame must be rejected cleanly without OOM or aborting stream.
+        stream.extend_from_slice(
+            b"--renku\r\nContent-Type: image/jpeg\r\nContent-Length: 999999999\r\n\r\n",
+        );
+        // Valid second frame after a normal boundary
+        stream.extend_from_slice(
+            format!(
+                "--renku\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                f2.len()
+            )
+            .as_bytes(),
+        );
+        stream.extend_from_slice(f2);
+        stream.extend_from_slice(b"\r\n");
+
+        let stop = AtomicBool::new(false);
+        let mut frames = Vec::new();
+        parse_multipart_jpeg_stream(&mut stream.as_slice(), &stop, |jpg| {
+            frames.push(jpg);
+        });
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], f1);
+        assert_eq!(frames[1], f2);
     }
 }

@@ -62,6 +62,7 @@ pub struct CastView {
     receiver_server: Option<ReceiverServer>,
     companion_receiver: Option<CompanionReceiver>,
     received_image: Option<Arc<RenderImage>>,
+    decoding_frame: bool,
     _receiver_poll_task: Option<gpui::Task<()>>,
     banner: Option<(String, bool, Instant)>,
 }
@@ -130,6 +131,7 @@ impl CastView {
             receiver_server: None,
             companion_receiver: None,
             received_image: None,
+            decoding_frame: false,
             _receiver_poll_task: None,
             banner: None,
         };
@@ -335,7 +337,60 @@ impl CastView {
             ) {
                 Ok(comp) => {
                     self.companion_receiver = Some(comp);
+                    self.decoding_frame = false;
                     self.banner = None;
+                    self._receiver_poll_task = Some(cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(33))
+                                .await;
+                            let keep = this
+                                .update(cx, |view, cx| {
+                                    let Some(comp) = &view.companion_receiver else {
+                                        return false;
+                                    };
+                                    if !view.decoding_frame
+                                        && let Some(bytes) = comp.try_recv_latest_frame()
+                                    {
+                                        view.decoding_frame = true;
+                                        cx.spawn(async move |this, cx| {
+                                            let decoded = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    decode_to_render_image(&bytes)
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.decoding_frame = false;
+                                                if let Some(frame) = decoded {
+                                                    v.received_image = Some(frame);
+                                                    if v.receiver.active_session.is_none() {
+                                                        v.receiver.active_session =
+                                                            Some(ActiveSession {
+                                                                peer_name: "AirPlay".into(),
+                                                                peer_ip: Ipv4Addr::LOCALHOST,
+                                                                protocol: CastProtocol::AirPlay,
+                                                                media_title: "Screen Mirroring"
+                                                                    .into(),
+                                                                volume_pct: 80,
+                                                                paused: false,
+                                                                is_receiving: true,
+                                                            });
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                    }));
                     return;
                 }
                 Err(err) => {
