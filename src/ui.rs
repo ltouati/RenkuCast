@@ -71,8 +71,11 @@ impl MirrorView {
             let (w, h) = compute_mirror_window_size(next.width, next.height);
             window.resize(size(px(w), px(h)));
         }
-        self.frame = Some(next);
+        if let Some(prev) = self.frame.replace(next) {
+            let _ = window.drop_image(prev.image);
+        }
         cx.notify();
+        window.refresh();
     }
 }
 
@@ -113,7 +116,7 @@ pub struct CastView {
     companion_receiver: Option<CompanionReceiver>,
     mirror_window: Option<WindowHandle<MirrorView>>,
     mirror_window_opening: bool,
-    last_received_frame: Option<DecodedFrame>,
+    last_received_jpeg: Option<Vec<u8>>,
     decoding_frame: bool,
     _receiver_poll_task: Option<gpui::Task<()>>,
     banner: Option<(String, bool, Instant)>,
@@ -184,7 +187,7 @@ impl CastView {
             companion_receiver: None,
             mirror_window: None,
             mirror_window_opening: false,
-            last_received_frame: None,
+            last_received_jpeg: None,
             decoding_frame: false,
             _receiver_poll_task: None,
             banner: None,
@@ -361,10 +364,13 @@ impl CastView {
     }
 
     fn close_mirror_window(&mut self, cx: &mut Context<Self>) {
-        self.last_received_frame = None;
+        self.last_received_jpeg = None;
         self.mirror_window_opening = false;
         if let Some(handle) = self.mirror_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
+            let _ = handle.update(cx, |mirror, window, _| {
+                if let Some(prev) = mirror.frame.take() {
+                    let _ = window.drop_image(prev.image);
+                }
                 window.remove_window();
             });
         }
@@ -376,13 +382,6 @@ impl CastView {
         title: &str,
         cx: &mut Context<Self>,
     ) {
-        let snapshot = DecodedFrame {
-            image: Arc::clone(&frame.image),
-            width: frame.width,
-            height: frame.height,
-        };
-        self.last_received_frame = Some(snapshot);
-
         if let Some(handle) = self.mirror_window {
             let updated = handle.update(cx, |mirror, window, cx| {
                 mirror.set_frame(
@@ -480,6 +479,7 @@ impl CastView {
                                         && let Some(bytes) = comp.try_recv_latest_frame()
                                     {
                                         view.decoding_frame = true;
+                                        view.last_received_jpeg = Some(bytes.clone());
                                         cx.spawn(async move |this, cx| {
                                             let decoded = cx
                                                 .background_executor()
@@ -1596,7 +1596,7 @@ impl CastView {
                     )
             }))
             .children(is_enabled.then(|| {
-                let is_mirroring = self.last_received_frame.is_some();
+                let is_mirroring = self.last_received_jpeg.is_some();
                 div()
                     .flex_1()
                     .min_h(px(120.0))
@@ -1628,13 +1628,10 @@ impl CastView {
                             .text_xs()
                             .text_color(rgb(0xFFFFFF))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ref last) = this.last_received_frame {
-                                    let f = DecodedFrame {
-                                        image: Arc::clone(&last.image),
-                                        width: last.width,
-                                        height: last.height,
-                                    };
-                                    this.present_received_frame(f, "AirPlay — RenkuOS", cx);
+                                if let Some(bytes) = this.last_received_jpeg.clone()
+                                    && let Some(frame) = decode_to_render_image(&bytes)
+                                {
+                                    this.present_received_frame(frame, "AirPlay — RenkuOS", cx);
                                 }
                             }))
                             .child(self.tr("Show Window"))
@@ -1662,7 +1659,7 @@ fn decode_to_render_image(bytes: &[u8]) -> Option<DecodedFrame> {
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let max_dim = 1920u32;
+    let max_dim = 1280u32;
     let resized = if decoded.width() > max_dim || decoded.height() > max_dim {
         decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
     } else {

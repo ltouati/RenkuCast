@@ -154,7 +154,7 @@ impl CompanionReceiver {
         });
 
         let video_sink = format!(
-            "jpegenc quality=75 ! multipartmux boundary=renku ! tcpclientsink host=127.0.0.1 port={frame_port}"
+            "jpegenc quality=70 ! multipartmux boundary=renku ! tcpclientsink host=127.0.0.1 port={frame_port}"
         );
 
         let child_stdout = log_file
@@ -180,6 +180,8 @@ impl CompanionReceiver {
             .arg(&mac)
             .arg("-vs")
             .arg(&video_sink)
+            .arg("-vsync")
+            .arg("no")
             .stdin(Stdio::null())
             .stdout(child_stdout)
             .stderr(child_stderr);
