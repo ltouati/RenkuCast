@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,7 @@ pub fn find_companion_binary() -> Option<PathBuf> {
 pub struct CompanionReceiver {
     child: Option<Child>,
     stop: Arc<AtomicBool>,
+    stream_ended: Arc<AtomicBool>,
     announcer: Option<JoinHandle<()>>,
     frame_worker: Option<JoinHandle<()>>,
     frame_rx: Receiver<Vec<u8>>,
@@ -122,8 +123,10 @@ impl CompanionReceiver {
         );
 
         let stop = Arc::new(AtomicBool::new(false));
+        let stream_ended = Arc::new(AtomicBool::new(false));
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(FRAME_CHANNEL_CAP);
         let stop_frames = Arc::clone(&stop);
+        let ended_frames = Arc::clone(&stream_ended);
         let mut frame_log = log_file.as_ref().and_then(|f| f.try_clone().ok());
         let frame_worker = thread::spawn(move || {
             let mut frame_count: u64 = 0;
@@ -133,16 +136,14 @@ impl CompanionReceiver {
                         log_line(&mut frame_log, &format!("frame stream connected from {peer}"));
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                        parse_multipart_jpeg_stream(&mut stream, &stop_frames, |jpg| {
-                            frame_count += 1;
-                            if frame_count <= 5 || frame_count.is_multiple_of(60) {
-                                log_line(
-                                    &mut frame_log,
-                                    &format!("decoded JPEG frame #{frame_count} ({} bytes)", jpg.len()),
-                                );
-                            }
-                            let _ = frame_tx.try_send(jpg);
-                        });
+                        handle_frame_stream(
+                            &mut stream,
+                            &stop_frames,
+                            &frame_tx,
+                            &ended_frames,
+                            &mut frame_count,
+                            &mut frame_log,
+                        );
                         log_line(&mut frame_log, "frame stream closed");
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -332,6 +333,7 @@ impl CompanionReceiver {
         Ok(Self {
             child: Some(child),
             stop,
+            stream_ended,
             announcer: Some(announcer),
             frame_worker: Some(frame_worker),
             frame_rx,
@@ -345,6 +347,12 @@ impl CompanionReceiver {
             latest = Some(jpg);
         }
         latest
+    }
+
+    /// Returns `true` once when the active companion video stream closes
+    /// (e.g. when the iPhone or Mac turns AirPlay Screen Mirroring off).
+    pub fn take_stream_ended(&self) -> bool {
+        self.stream_ended.swap(false, Ordering::AcqRel)
     }
 
     pub fn stop(&mut self) {
@@ -420,6 +428,31 @@ fn read_exact_stoppable<R: Read>(
         }
     }
     Ok(true)
+}
+
+fn handle_frame_stream<R: Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    frame_tx: &SyncSender<Vec<u8>>,
+    stream_ended: &AtomicBool,
+    total_frames: &mut u64,
+    frame_log: &mut Option<File>,
+) {
+    let mut session_frames: u64 = 0;
+    parse_multipart_jpeg_stream(reader, stop, |jpg| {
+        session_frames += 1;
+        *total_frames += 1;
+        if *total_frames <= 5 || total_frames.is_multiple_of(60) {
+            log_line(
+                frame_log,
+                &format!("decoded JPEG frame #{} ({} bytes)", *total_frames, jpg.len()),
+            );
+        }
+        let _ = frame_tx.try_send(jpg);
+    });
+    if session_frames > 0 && !stop.load(Ordering::Acquire) {
+        stream_ended.store(true, Ordering::Release);
+    }
 }
 
 /// Parses a `multipartmux boundary=renku` JPEG stream and invokes `on_frame`
@@ -559,5 +592,34 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], f1);
         assert_eq!(frames[1], f2);
+    }
+
+    #[test]
+    fn signals_stream_ended_only_after_frames_received() {
+        let f1 = b"\xff\xd8\xff\xe0frame1\xff\xd9";
+        let mut with_frame = Vec::new();
+        with_frame.extend_from_slice(
+            format!(
+                "--renku\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                f1.len()
+            )
+            .as_bytes(),
+        );
+        with_frame.extend_from_slice(f1);
+        with_frame.extend_from_slice(b"\r\n");
+
+        let stop = AtomicBool::new(false);
+        let ended = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut total = 0u64;
+        handle_frame_stream(&mut with_frame.as_slice(), &stop, &tx, &ended, &mut total, &mut None);
+        assert_eq!(total, 1);
+        assert!(rx.try_recv().is_ok());
+        assert!(ended.swap(false, Ordering::AcqRel));
+
+        // Empty disconnect (no frames) must not falsely signal stream ended.
+        let empty: &[u8] = b"";
+        handle_frame_stream(&mut &empty[..], &stop, &tx, &ended, &mut total, &mut None);
+        assert!(!ended.load(Ordering::Acquire));
     }
 }

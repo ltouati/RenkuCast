@@ -475,6 +475,12 @@ impl CastView {
                                     let Some(comp) = &view.companion_receiver else {
                                         return false;
                                     };
+                                    if comp.take_stream_ended() {
+                                        view.receiver.active_session = None;
+                                        view.close_mirror_window(cx);
+                                        cx.notify();
+                                        return true;
+                                    }
                                     if !view.decoding_frame
                                         && let Some(bytes) = comp.try_recv_latest_frame()
                                     {
