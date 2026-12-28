@@ -37,7 +37,7 @@ pub enum CastTab {
 }
 
 const VISIBLE_DEVICE_ROWS: usize = 4;
-const SCROLLBAR_HEIGHT_PX: f32 = 300.0;
+const SCROLLBAR_HEIGHT_PX: f32 = 288.0;
 
 pub struct CastView {
     focus_handle: FocusHandle,
@@ -931,7 +931,7 @@ impl CastView {
                     let entity_step = cx.entity().downgrade();
                     let entity_page = cx.entity().downgrade();
                     let entity_thumb = cx.entity().downgrade();
-                    renku_vertical_scrollbar(
+                    div().h(px(SCROLLBAR_HEIGHT_PX)).child(renku_vertical_scrollbar(
                         &self.theme,
                         &self.device_scroll,
                         SCROLLBAR_HEIGHT_PX,
@@ -954,7 +954,7 @@ impl CastView {
                                 cx.notify();
                             });
                         },
-                    )
+                    ))
                 });
 
                 div()
