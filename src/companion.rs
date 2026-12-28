@@ -15,8 +15,8 @@
 
 use crate::airplay_client::AirPlayClient;
 use crate::mdns::{
-    MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement_with_pk,
-    encode_raop_announcement_with_pk, query_matches_airplay,
+    MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement_with_options,
+    encode_raop_announcement_with_options, query_matches_airplay,
 };
 use crate::receiver::is_lan_ipv4;
 use crate::receiver::ReceiverMode;
@@ -227,6 +227,7 @@ impl CompanionReceiver {
 
         let stop_bg = Arc::clone(&stop);
         let name_owned = name.to_string();
+        let require_pin = mode == ReceiverMode::AskFirst;
         let mut mdns_log = log_file.as_ref().and_then(|f| f.try_clone().ok());
         let announcer = thread::spawn(move || {
             let safe_host: String = name_owned
@@ -270,23 +271,25 @@ impl CompanionReceiver {
                 let Some(cur_ip) = detect_lan_ipv4() else {
                     return;
                 };
-                if let Ok(pkt) = encode_airplay_announcement_with_pk(
+                if let Ok(pkt) = encode_airplay_announcement_with_options(
                     &name_owned,
                     &hostname,
                     cur_ip,
                     COMPANION_PORT,
                     ttl,
                     live_pk_hex.as_deref(),
+                    require_pin,
                 ) {
                     let _ = sock.send_to(&pkt, target);
                 }
-                if let Ok(pkt) = encode_raop_announcement_with_pk(
+                if let Ok(pkt) = encode_raop_announcement_with_options(
                     &name_owned,
                     &hostname,
                     cur_ip,
                     COMPANION_PORT,
                     ttl,
                     live_pk_hex.as_deref(),
+                    require_pin,
                 ) {
                     let _ = sock.send_to(&pkt, target);
                 }

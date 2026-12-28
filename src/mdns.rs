@@ -181,6 +181,20 @@ pub fn encode_airplay_announcement_with_pk(
     ttl: u32,
     pk_hex: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    encode_airplay_announcement_with_options(device_name, hostname, ip, port, ttl, pk_hex, false)
+}
+
+/// Same as [`encode_airplay_announcement_with_pk`] with explicit PIN-requirement
+/// flag (`pw=true` when `require_pin` is set so iOS prompts for the 4-digit PIN).
+pub fn encode_airplay_announcement_with_options(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+    pk_hex: Option<&str>,
+    require_pin: bool,
+) -> Result<Vec<u8>, String> {
     let clean_name = sanitize_mdns_label(device_name, 63);
     let label = if clean_name.is_empty() {
         "RenkuOS"
@@ -193,12 +207,13 @@ pub fn encode_airplay_announcement_with_pk(
     let features_kv = format!("features={AIRPLAY_FEATURES}");
     let pi_kv = format!("pi={AIRPLAY_PI_UUID}");
     let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    let pw_kv = if require_pin { "pw=true" } else { "pw=false" };
     // Exact AirPlay Video/Screen-Mirroring/Audio TXT keys required by iOS
     let txt_entries = [
         deviceid_kv.as_str(),
         features_kv.as_str(),
         "flags=0x4",
-        "pw=false",
+        pw_kv,
         "model=AppleTV3,2",
         pk_kv.as_str(),
         pi_kv.as_str(),
@@ -241,6 +256,20 @@ pub fn encode_raop_announcement_with_pk(
     ttl: u32,
     pk_hex: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    encode_raop_announcement_with_options(device_name, hostname, ip, port, ttl, pk_hex, false)
+}
+
+/// Same as [`encode_raop_announcement_with_pk`] with explicit PIN-requirement
+/// flag (`pw=true` + `sf=0x8c` when `require_pin` is set).
+pub fn encode_raop_announcement_with_options(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+    pk_hex: Option<&str>,
+    require_pin: bool,
+) -> Result<Vec<u8>, String> {
     // 13-byte `<12-hex>@` prefix leaves 50 UTF-8 bytes for the RFC 1035 63-byte label cap.
     let clean_name = sanitize_mdns_label(device_name, 50);
     let label = if clean_name.is_empty() {
@@ -252,6 +281,8 @@ pub fn encode_raop_announcement_with_pk(
     let instance = format!("{mac_compact}@{label}.{SERVICE_RAOP}");
     let ft_kv = format!("ft={AIRPLAY_FEATURES}");
     let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    let pw_kv = if require_pin { "pw=true" } else { "pw=false" };
+    let sf_kv = if require_pin { "sf=0x8c" } else { "sf=0x4" };
     let txt_entries = [
         "ch=2",
         "cn=0,1,2,3",
@@ -262,13 +293,13 @@ pub fn encode_raop_announcement_with_pk(
         "am=AppleTV3,2",
         "md=0,1,2",
         "rhd=5.6.0.0",
-        "pw=false",
+        pw_kv,
         "sr=44100",
         "ss=16",
         "sv=false",
         "tp=UDP",
         "txtvers=1",
-        "sf=0x4",
+        sf_kv,
         "vs=220.68",
         "vn=65537",
         pk_kv.as_str(),
@@ -742,5 +773,30 @@ mod tests {
         assert!(!query_matches_airplay(&q_other, "renkuos.local"));
         // Responses must never be treated as queries
         assert!(!query_matches_airplay(&airplay_pkt, "renkuos.local"));
+
+        // AskFirst PIN mode advertises pw=true and sf=0x8c
+        let pin_ap = encode_airplay_announcement_with_options(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(pin_ap.windows(7).any(|w| w == b"pw=true"));
+        let pin_raop = encode_raop_announcement_with_options(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(pin_raop.windows(7).any(|w| w == b"pw=true"));
+        assert!(pin_raop.windows(7).any(|w| w == b"sf=0x8c"));
     }
 }

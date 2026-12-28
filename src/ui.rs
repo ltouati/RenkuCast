@@ -1534,6 +1534,10 @@ impl CastView {
                                 this.receiver.rotate_pin();
                                 if let Some(srv) = &this.receiver_server {
                                     srv.set_pin(Some(this.receiver.pin_code.clone()));
+                                } else if this.companion_receiver.is_some()
+                                    && this.receiver.mode == ReceiverMode::AskFirst
+                                {
+                                    this.set_receiver_mode(ReceiverMode::AskFirst, cx);
                                 }
                                 cx.notify();
                             }))
