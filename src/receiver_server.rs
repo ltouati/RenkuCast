@@ -1019,7 +1019,7 @@ fn build_playback_info_bplist() -> Vec<u8> {
     out
 }
 
-fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     sock.connect(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 80))
         .ok()?;
