@@ -86,6 +86,7 @@ impl CastView {
             });
         }
 
+        let selected_device = if devices.is_empty() { None } else { Some(0) };
         let mut view = Self {
             focus_handle,
             theme,
@@ -93,7 +94,7 @@ impl CastView {
             active_tab: initial_tab,
             scanning: false,
             devices,
-            selected_device: None,
+            selected_device,
             sender_session: None,
             receiver,
             toast: None,
@@ -122,8 +123,11 @@ impl CastView {
                 view.scanning = false;
                 if !found.is_empty() {
                     view.devices = found;
+                    if view.selected_device.is_none() {
+                        view.selected_device = Some(0);
+                    }
                 }
-                view.set_toast(format!("mDNS scan complete ({} devices)", view.devices.len()));
+                view.set_toast(format!("Found {} device(s) on local network", view.devices.len()));
                 cx.notify();
             });
         })
@@ -132,6 +136,7 @@ impl CastView {
 
     fn connect_selected(&mut self, media_title: &str) {
         let Some(idx) = self.selected_device else {
+            self.set_toast("Select a device first");
             return;
         };
         let Some(dev) = self.devices.get(idx).cloned() else {
@@ -321,7 +326,7 @@ impl Render for CastView {
             .map(|(s, _)| s.clone())
             .unwrap_or_else(|| {
                 format!(
-                    "mDNS 224.0.0.251:5353  •  Receiver: {}  •  LAN-Only",
+                    "Local network  •  Receiver: {}",
                     self.receiver.mode.label()
                 )
             });
@@ -358,6 +363,7 @@ impl Render for CastView {
 impl CastView {
     fn render_sender(&self, pal: CastPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let devices = self.devices.clone();
+        let has_selection = self.selected_device.is_some();
         let active_session = self.sender_session.clone();
 
         div()
@@ -398,8 +404,50 @@ impl CastView {
                             }),
                     ),
             )
-            // Device cards
-            .child(
+            // Device cards or calm empty state
+            .child(if devices.is_empty() {
+                div()
+                    .w_full()
+                    .p(px(24.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.card))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(pal.text))
+                            .child("No AirPlay or Google Cast devices found"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child("Make sure your TV or speaker is powered on and on the same Wi-Fi network."),
+                    )
+                    .child(
+                        div()
+                            .id("btn-empty-scan")
+                            .mt(px(4.0))
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(pal.accent))
+                            .text_color(rgb(0xFFFFFF))
+                            .cursor_pointer()
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rescan(cx);
+                                cx.notify();
+                            }))
+                            .child("Scan Again"),
+                    )
+                    .into_any_element()
+            } else {
                 div()
                     .flex()
                     .flex_col()
@@ -451,8 +499,9 @@ impl CastView {
                             )
                             .animated(SharedString::from(format!("dev-card-{i}")), Motion::snappy())
                             .bg(if sel { pal.surface } else { pal.card })
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             // Action buttons for selected device
             .child(
                 div()
@@ -465,12 +514,14 @@ impl CastView {
                             .px(px(14.0))
                             .py(px(7.0))
                             .rounded(px(7.0))
-                            .bg(rgb(pal.accent))
-                            .text_color(rgb(0xFFFFFF))
+                            .bg(rgb(if has_selection { pal.accent } else { pal.surface }))
+                            .text_color(rgb(if has_selection { 0xFFFFFF } else { pal.muted }))
+                            .border_1()
+                            .border_color(rgb(if has_selection { pal.accent } else { pal.border }))
                             .cursor_pointer()
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_selected("Mirroring RenkuOS Display");
+                                this.connect_selected("Mirroring Display");
                                 cx.notify();
                             }))
                             .child("Mirror Screen"),
@@ -481,13 +532,14 @@ impl CastView {
                             .px(px(14.0))
                             .py(px(7.0))
                             .rounded(px(7.0))
-                            .bg(rgb(pal.card))
+                            .bg(rgb(if has_selection { pal.card } else { pal.surface }))
                             .border_1()
                             .border_color(rgb(pal.border))
+                            .text_color(rgb(if has_selection { pal.text } else { pal.muted }))
                             .cursor_pointer()
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.connect_selected("Streaming System Audio (ALAC/PCM)");
+                                this.connect_selected("Streaming System Audio");
                                 cx.notify();
                             }))
                             .child("Stream Audio"),
