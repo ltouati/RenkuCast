@@ -180,7 +180,6 @@ impl CompanionReceiver {
             .arg(&mac)
             .arg("-vs")
             .arg(&video_sink)
-            .arg("-d")
             .stdin(Stdio::null())
             .stdout(child_stdout)
             .stderr(child_stderr);

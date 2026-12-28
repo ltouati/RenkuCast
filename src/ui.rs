@@ -4,10 +4,11 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    Context, FocusHandle, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    px, rgb,
+    AppContext, Bounds, Context, FocusHandle, ImageSource, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, img, px,
+    rgb, size,
 };
 use std::sync::Arc;
 use renku_cast::airplay_client::AirPlayClient;
@@ -16,7 +17,8 @@ use renku_cast::companion::{CompanionReceiver, find_companion_binary};
 use renku_cast::i18n::Catalog;
 use renku_cast::mdns::{CastProtocol, DiscoveredDevice, discover_lan_devices};
 use renku_cast::receiver::{
-    ActiveSession, ConsentRequest, ReceiverMode, ReceiverState, is_lan_ipv4,
+    ActiveSession, ConsentRequest, ReceiverMode, ReceiverState, compute_mirror_window_size,
+    is_lan_ipv4,
 };
 use renku_cast::receiver_server::{ReceiverEvent, ReceiverServer};
 use renku_cast::stream_server::{ScreenStreamServer, encode_screen_jpeg};
@@ -42,6 +44,54 @@ pub enum CastTab {
 const VISIBLE_DEVICE_ROWS: usize = 4;
 const SCROLLBAR_HEIGHT_PX: f32 = 288.0;
 
+struct DecodedFrame {
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+}
+
+struct MirrorView {
+    frame: Option<DecodedFrame>,
+    last_is_landscape: bool,
+}
+
+impl MirrorView {
+    fn new(initial: DecodedFrame) -> Self {
+        let last_is_landscape = initial.width > initial.height;
+        Self {
+            frame: Some(initial),
+            last_is_landscape,
+        }
+    }
+
+    fn set_frame(&mut self, next: DecodedFrame, window: &mut Window, cx: &mut Context<Self>) {
+        let next_is_landscape = next.width > next.height;
+        if next_is_landscape != self.last_is_landscape {
+            self.last_is_landscape = next_is_landscape;
+            let (w, h) = compute_mirror_window_size(next.width, next.height);
+            window.resize(size(px(w), px(h)));
+        }
+        self.frame = Some(next);
+        cx.notify();
+    }
+}
+
+impl Render for MirrorView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(rgb(0x0B0D12))
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(self.frame.as_ref().map(|f| {
+                img(ImageSource::Render(Arc::clone(&f.image)))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+            }))
+    }
+}
+
 pub struct CastView {
     focus_handle: FocusHandle,
     theme: HaikuTheme,
@@ -61,7 +111,9 @@ pub struct CastView {
     receiver: ReceiverState,
     receiver_server: Option<ReceiverServer>,
     companion_receiver: Option<CompanionReceiver>,
-    received_image: Option<Arc<RenderImage>>,
+    mirror_window: Option<WindowHandle<MirrorView>>,
+    mirror_window_opening: bool,
+    last_received_frame: Option<DecodedFrame>,
     decoding_frame: bool,
     _receiver_poll_task: Option<gpui::Task<()>>,
     banner: Option<(String, bool, Instant)>,
@@ -130,7 +182,9 @@ impl CastView {
             receiver,
             receiver_server: None,
             companion_receiver: None,
-            received_image: None,
+            mirror_window: None,
+            mirror_window_opening: false,
+            last_received_frame: None,
             decoding_frame: false,
             _receiver_poll_task: None,
             banner: None,
@@ -306,11 +360,84 @@ impl CastView {
         self.sender_session = None;
     }
 
+    fn close_mirror_window(&mut self, cx: &mut Context<Self>) {
+        self.last_received_frame = None;
+        self.mirror_window_opening = false;
+        if let Some(handle) = self.mirror_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    fn present_received_frame(
+        &mut self,
+        frame: DecodedFrame,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = DecodedFrame {
+            image: Arc::clone(&frame.image),
+            width: frame.width,
+            height: frame.height,
+        };
+        self.last_received_frame = Some(snapshot);
+
+        if let Some(handle) = self.mirror_window {
+            let updated = handle.update(cx, |mirror, window, cx| {
+                mirror.set_frame(
+                    DecodedFrame {
+                        image: Arc::clone(&frame.image),
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            if updated.is_ok() {
+                return;
+            }
+            self.mirror_window = None;
+        }
+
+        if self.mirror_window_opening {
+            return;
+        }
+        self.mirror_window_opening = true;
+
+        let (win_w, win_h) = compute_mirror_window_size(frame.width, frame.height);
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let win_title: SharedString = title.to_string().into();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(win_title),
+                    ..Default::default()
+                }),
+                is_resizable: true,
+                ..Default::default()
+            },
+            |_window, cx| cx.new(|_| MirrorView::new(frame)),
+        );
+        cx.spawn(async move |this, cx| {
+            let res = open_task.await;
+            let _ = this.update(cx, |v, _cx| {
+                v.mirror_window_opening = false;
+                if let Ok(handle) = res {
+                    v.mirror_window = Some(handle);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn set_receiver_mode(&mut self, next: ReceiverMode, cx: &mut Context<Self>) {
         self.receiver.set_mode(next);
         if next == ReceiverMode::Off {
             self._receiver_poll_task = None;
-            self.received_image = None;
+            self.close_mirror_window(cx);
             if let Some(mut comp) = self.companion_receiver.take() {
                 comp.stop();
             }
@@ -363,7 +490,11 @@ impl CastView {
                                             let _ = this.update(cx, |v, cx| {
                                                 v.decoding_frame = false;
                                                 if let Some(frame) = decoded {
-                                                    v.received_image = Some(frame);
+                                                    v.present_received_frame(
+                                                        frame,
+                                                        "AirPlay — RenkuOS",
+                                                        cx,
+                                                    );
                                                     if v.receiver.active_session.is_none() {
                                                         v.receiver.active_session =
                                                             Some(ActiveSession {
@@ -488,7 +619,7 @@ impl CastView {
                                         ReceiverEvent::Stopped { .. } => {
                                             latest_photo = None;
                                             view.receiver.active_session = None;
-                                            view.received_image = None;
+                                            view.close_mirror_window(cx);
                                         }
                                         ReceiverEvent::FairPlayUnsupported { .. } => {
                                             view.set_banner(
@@ -509,7 +640,8 @@ impl CastView {
                                             .await;
                                         if let Some(frame) = decoded {
                                             let _ = this.update(cx, |v, cx| {
-                                                v.received_image = Some(frame);
+                                                let title = format!("AirPlay — {peer_ip}");
+                                                v.present_received_frame(frame, &title, cx);
                                                 v.receiver.active_session = Some(ActiveSession {
                                                     peer_name: format!("{peer_ip}"),
                                                     peer_ip,
@@ -1464,38 +1596,49 @@ impl CastView {
                     )
             }))
             .children(is_enabled.then(|| {
-                let preview = self.received_image.clone();
+                let is_mirroring = self.last_received_frame.is_some();
                 div()
                     .flex_1()
                     .min_h(px(120.0))
                     .w_full()
-                    .p(px(if preview.is_some() { 4.0 } else { 16.0 }))
+                    .p(px(16.0))
                     .rounded(px(10.0))
-                    .bg(rgb(if preview.is_some() {
-                        0x0E1014
-                    } else {
-                        pal.surface
-                    }))
+                    .bg(rgb(pal.surface))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .flex()
+                    .flex_col()
+                    .gap(px(8.0))
                     .items_center()
                     .justify_center()
                     .text_xs()
                     .text_color(rgb(pal.muted))
-                    .child(if let Some(frame) = preview {
-                        img(ImageSource::Render(frame))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .child(match active {
-                                Some(ref s) => format!("{} — {}", s.peer_name, s.media_title),
-                                None => self.tr("Waiting for a device to connect…"),
-                            })
-                            .into_any_element()
+                    .child(match active {
+                        Some(ref s) => format!("{} — {}", s.peer_name, s.media_title),
+                        None => self.tr("Waiting for a device to connect…"),
                     })
+                    .children(is_mirroring.then(|| {
+                        div()
+                            .id("reopen-mirror-window")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(pal.accent))
+                            .text_xs()
+                            .text_color(rgb(0xFFFFFF))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref last) = this.last_received_frame {
+                                    let f = DecodedFrame {
+                                        image: Arc::clone(&last.image),
+                                        width: last.width,
+                                        height: last.height,
+                                    };
+                                    this.present_received_frame(f, "AirPlay — RenkuOS", cx);
+                                }
+                            }))
+                            .child(self.tr("Show Window"))
+                    }))
             }))
     }
 }
@@ -1509,7 +1652,7 @@ impl Drop for CastView {
     }
 }
 
-fn decode_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+fn decode_to_render_image(bytes: &[u8]) -> Option<DecodedFrame> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -1519,7 +1662,7 @@ fn decode_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let max_dim = 1024u32;
+    let max_dim = 1920u32;
     let resized = if decoded.width() > max_dim || decoded.height() > max_dim {
         decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
     } else {
@@ -1533,7 +1676,11 @@ fn decode_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     }
     let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)?;
     let frame = image::Frame::new(buf);
-    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+    Some(DecodedFrame {
+        image: Arc::new(RenderImage::new(smallvec::smallvec![frame])),
+        width: w,
+        height: h,
+    })
 }
 
 fn open_real_cast_session(

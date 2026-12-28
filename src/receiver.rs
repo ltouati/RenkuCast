@@ -200,6 +200,27 @@ impl ReceiverState {
     }
 }
 
+/// Computes a comfortable, aspect-preserving GPUI window size `(width, height)`
+/// for a mirrored AirPlay frame of pixel dimensions `(src_w, src_h)`.
+/// Portrait devices (e.g. iPhone) cap at 780px height; landscape streams cap at
+/// 960×720px, with a 280×220px minimum so window chrome never clips.
+pub fn compute_mirror_window_size(src_w: u32, src_h: u32) -> (f32, f32) {
+    if src_w == 0 || src_h == 0 {
+        return (640.0, 480.0);
+    }
+    let fw = src_w as f32;
+    let fh = src_h as f32;
+    let (max_w, max_h) = if fh > fw {
+        (540.0_f32, 780.0_f32)
+    } else {
+        (960.0_f32, 720.0_f32)
+    };
+    let scale = (max_w / fw).min(max_h / fh).min(1.0);
+    let w = (fw * scale).round().max(280.0);
+    let h = (fh * scale).round().max(220.0);
+    (w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +263,22 @@ mod tests {
         assert!(st.pending_consent.is_some());
         st.accept_pending();
         assert!(st.active_session.is_some());
+    }
+
+    #[test]
+    fn computes_proportional_mirror_window_sizes() {
+        // Portrait iPhone (1170x2532) -> tall phone window capped at 780px height
+        let (pw, ph) = compute_mirror_window_size(1170, 2532);
+        assert!((ph - 780.0).abs() < 1.0);
+        assert!(pw >= 355.0 && pw <= 365.0);
+
+        // Landscape 16:9 (1920x1080) -> 960x540
+        let (lw, lh) = compute_mirror_window_size(1920, 1080);
+        assert!((lw - 960.0).abs() < 1.0);
+        assert!((lh - 540.0).abs() < 1.0);
+
+        // Zero / degenerate dimensions fall back cleanly
+        let (dw, dh) = compute_mirror_window_size(0, 0);
+        assert!(dw >= 280.0 && dh >= 220.0);
     }
 }
