@@ -13,7 +13,7 @@ use gpui::{
 use std::sync::Arc;
 use renku_cast::airplay_client::{AirPlayClient, PendingHapPairing};
 use renku_cast::castv2_client::CastV2Client;
-use renku_cast::companion::{CompanionReceiver, find_companion_binary};
+use renku_cast::companion::{BoundedLog, CompanionReceiver, find_companion_binary};
 use renku_cast::i18n::Catalog;
 use renku_cast::mdns::{CastProtocol, DiscoveredDevice, discover_lan_devices};
 use renku_cast::receiver::{
@@ -115,10 +115,12 @@ pub struct CastView {
     pin_error: Option<String>,
     pending_hap: Option<PendingHapPairing>,
     receiver: ReceiverState,
+    receiver_gen: u64,
     receiver_server: Option<ReceiverServer>,
     companion_receiver: Option<CompanionReceiver>,
     mirror_window: Option<WindowHandle<MirrorView>>,
     mirror_window_opening: bool,
+    mirror_window_dismissed: bool,
     mirror_gen: u64,
     last_received_jpeg: Option<Vec<u8>>,
     decoding_frame: bool,
@@ -170,6 +172,13 @@ impl CastView {
 
         let selected_device = if devices.is_empty() { None } else { Some(0) };
         let device_scroll = ScrollBarState::with_bounds(devices.len(), VISIBLE_DEVICE_ROWS);
+        let entity_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = entity_close.update(cx, |view, cx| {
+                view.close_mirror_window(cx);
+            });
+            true
+        });
         let mut view = Self {
             focus_handle,
             theme,
@@ -189,10 +198,12 @@ impl CastView {
             pin_error: None,
             pending_hap: None,
             receiver,
+            receiver_gen: 0,
             receiver_server: None,
             companion_receiver: None,
             mirror_window: None,
             mirror_window_opening: false,
+            mirror_window_dismissed: false,
             mirror_gen: 0,
             last_received_jpeg: None,
             decoding_frame: false,
@@ -274,6 +285,20 @@ impl CastView {
         self.start_connect_with_pin(dev, None, cx);
     }
 
+    fn cancel_pin_prompt(&mut self) {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        self.connecting_ip = None;
+        self.pin_prompt_device = None;
+        self.pin_input.clear();
+        self.pin_error = None;
+        self.pending_hap = None;
+        self.banner = None;
+    }
+
+    fn format_backoff_localized(&self, err: &str) -> String {
+        format_backoff_hint_with(err, |k| self.tr(k))
+    }
+
     fn start_connect_with_pin(
         &mut self,
         dev: DiscoveredDevice,
@@ -290,11 +315,17 @@ impl CastView {
         let pending_hap = self.pending_hap.take();
         cx.notify();
 
+        enum PinPromptError {
+            WrongPin,
+            Expired,
+            Backoff(String),
+        }
+
         enum ConnectOutcome {
             Connected(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String),
             NeedPin {
                 pending: Option<PendingHapPairing>,
-                error_msg: Option<String>,
+                error: Option<PinPromptError>,
             },
             Failed(String),
         }
@@ -320,11 +351,11 @@ impl CastView {
                         return match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                             Ok(pending) => ConnectOutcome::NeedPin {
                                 pending: Some(pending),
-                                error_msg: None,
+                                error: None,
                             },
                             Err(e) if e.contains("HAP error [03]") => ConnectOutcome::NeedPin {
                                 pending: None,
-                                error_msg: Some(format_backoff_hint(&e)),
+                                error: Some(PinPromptError::Backoff(e)),
                             },
                             Err(e) => ConnectOutcome::Failed(e),
                         };
@@ -333,29 +364,47 @@ impl CastView {
                     match open_real_cast_session(&dev_bg, pin_bg.as_deref(), pending_hap) {
                         Ok((tx, handle, detail)) => ConnectOutcome::Connected(tx, handle, detail),
                         Err(err) => {
-                            let wrong_pin = err.contains("HAP error [02]")
-                                || err.contains("auth rejected");
+                            let wrong_pin = err.contains("HAP error [02]");
                             let backoff = err.contains("HAP error [03]");
+                            let expired = err.contains("PIN session expired");
                             if is_airplay && backoff {
                                 // Never hammer Apple TV during HAP backoff (doing so extends RetryDelay).
                                 ConnectOutcome::NeedPin {
                                     pending: None,
-                                    error_msg: Some(format_backoff_hint(&err)),
+                                    error: Some(PinPromptError::Backoff(err)),
+                                }
+                            } else if is_airplay && expired {
+                                match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
+                                    Ok(next_pending) => ConnectOutcome::NeedPin {
+                                        pending: Some(next_pending),
+                                        error: Some(PinPromptError::Expired),
+                                    },
+                                    Err(e) if e.contains("HAP error [03]") => {
+                                        ConnectOutcome::NeedPin {
+                                            pending: None,
+                                            error: Some(PinPromptError::Backoff(e)),
+                                        }
+                                    }
+                                    Err(e) => ConnectOutcome::Failed(e),
                                 }
                             } else if is_airplay && wrong_pin {
                                 // Brief pause so receiver clears prior M1 before opening a fresh M1->M2.
                                 thread::sleep(Duration::from_millis(650));
-                                let next_pending =
-                                    AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port)
-                                        .ok();
-                                let error_msg = if pin_bg.is_some() {
-                                    Some("Incorrect PIN — please try again.".into())
-                                } else {
-                                    None
-                                };
-                                ConnectOutcome::NeedPin {
-                                    pending: next_pending,
-                                    error_msg,
+                                match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
+                                    Ok(next_pending) => ConnectOutcome::NeedPin {
+                                        pending: Some(next_pending),
+                                        error: pin_bg.is_some().then_some(PinPromptError::WrongPin),
+                                    },
+                                    Err(e) if e.contains("HAP error [03]") => {
+                                        ConnectOutcome::NeedPin {
+                                            pending: None,
+                                            error: Some(PinPromptError::Backoff(e)),
+                                        }
+                                    }
+                                    Err(_) => ConnectOutcome::NeedPin {
+                                        pending: None,
+                                        error: pin_bg.is_some().then_some(PinPromptError::WrongPin),
+                                    },
                                 }
                             } else {
                                 ConnectOutcome::Failed(err)
@@ -397,10 +446,18 @@ impl CastView {
                         });
                         view.banner = None;
                     }
-                    ConnectOutcome::NeedPin { pending, error_msg } => {
+                    ConnectOutcome::NeedPin { pending, error } => {
                         view.pin_prompt_device = Some(dev.clone());
                         view.pin_input.clear();
-                        view.pin_error = error_msg.map(|m| view.tr(&m));
+                        view.pin_error = error.map(|e| match e {
+                            PinPromptError::WrongPin => {
+                                view.tr("Incorrect PIN — please try again.")
+                            }
+                            PinPromptError::Expired => {
+                                view.tr("PIN expired — enter the new code.")
+                            }
+                            PinPromptError::Backoff(raw) => view.format_backoff_localized(&raw),
+                        });
                         view.pending_hap = pending;
                         view.banner = None;
                     }
@@ -454,6 +511,7 @@ impl CastView {
         self.mirror_gen = self.mirror_gen.wrapping_add(1);
         self.last_received_jpeg = None;
         self.mirror_window_opening = false;
+        self.mirror_window_dismissed = false;
         if let Some(handle) = self.mirror_window.take() {
             let _ = handle.update(cx, |mirror, window, _| {
                 if let Some(prev) = mirror.frame.take() {
@@ -468,8 +526,12 @@ impl CastView {
         &mut self,
         frame: DecodedFrame,
         title: &str,
+        force_open: bool,
         cx: &mut Context<Self>,
     ) {
+        if force_open {
+            self.mirror_window_dismissed = false;
+        }
         if let Some(handle) = self.mirror_window {
             let updated = handle.update(cx, |mirror, window, cx| {
                 mirror.set_frame(
@@ -486,12 +548,17 @@ impl CastView {
                 return;
             }
             self.mirror_window = None;
+            if !force_open {
+                self.mirror_window_dismissed = true;
+                return;
+            }
         }
 
-        if self.mirror_window_opening {
+        if self.mirror_window_dismissed || self.mirror_window_opening {
             return;
         }
         self.mirror_window_opening = true;
+        let open_gen = self.mirror_gen;
 
         let (win_w, win_h) = compute_mirror_window_size(frame.width, frame.height);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
@@ -510,127 +577,35 @@ impl CastView {
         );
         cx.spawn(async move |this, cx| {
             let res = open_task.await;
-            let _ = this.update(cx, |v, _cx| {
+            let _ = this.update(cx, |v, cx| {
                 v.mirror_window_opening = false;
                 if let Ok(handle) = res {
-                    v.mirror_window = Some(handle);
+                    if v.mirror_gen != open_gen {
+                        let _ = handle.update(cx, |mirror, window, _| {
+                            if let Some(prev) = mirror.frame.take() {
+                                let _ = window.drop_image(prev.image);
+                            }
+                            window.remove_window();
+                        });
+                    } else {
+                        v.mirror_window = Some(handle);
+                    }
                 }
             });
         })
         .detach();
     }
 
-    fn set_receiver_mode(&mut self, next: ReceiverMode, cx: &mut Context<Self>) {
-        self.receiver.set_mode(next);
-        if next == ReceiverMode::Off {
-            self._receiver_poll_task = None;
-            self.close_mirror_window(cx);
-            if let Some(mut comp) = self.companion_receiver.take() {
-                comp.stop();
-            }
-            if let Some(mut srv) = self.receiver_server.take() {
-                srv.shutdown();
-            }
-            self.banner = None;
-            return;
-        }
-        let mut companion_fallback_err: Option<String> = None;
-        if let Some(bin) = find_companion_binary() {
-            self._receiver_poll_task = None;
-            if let Some(mut srv) = self.receiver_server.take() {
-                srv.shutdown();
-            }
-            if let Some(mut old) = self.companion_receiver.take() {
-                old.stop();
-            }
-            match CompanionReceiver::start(
-                &bin,
-                "RenkuOS",
-                next,
-                Some(self.receiver.pin_code.as_str()),
-            ) {
-                Ok(comp) => {
-                    self.companion_receiver = Some(comp);
-                    self.decoding_frame = false;
-                    self.banner = None;
-                    self._receiver_poll_task = Some(cx.spawn(async move |this, cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(33))
-                                .await;
-                            let keep = this
-                                .update(cx, |view, cx| {
-                                    let Some(comp) = &view.companion_receiver else {
-                                        return false;
-                                    };
-                                    if comp.take_stream_ended() {
-                                        view.receiver.active_session = None;
-                                        view.close_mirror_window(cx);
-                                        cx.notify();
-                                        return true;
-                                    }
-                                    if !view.decoding_frame
-                                        && let Some(bytes) = comp.try_recv_latest_frame()
-                                    {
-                                        view.decoding_frame = true;
-                                        let gen_id = view.mirror_gen;
-                                        view.last_received_jpeg = Some(bytes.clone());
-                                        cx.spawn(async move |this, cx| {
-                                            let decoded = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    decode_to_render_image(&bytes)
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.decoding_frame = false;
-                                                if v.mirror_gen != gen_id {
-                                                    return;
-                                                }
-                                                if let Some(frame) = decoded {
-                                                    v.present_received_frame(
-                                                        frame,
-                                                        "AirPlay — RenkuOS",
-                                                        cx,
-                                                    );
-                                                    if v.receiver.active_session.is_none() {
-                                                        v.receiver.active_session =
-                                                            Some(ActiveSession {
-                                                                peer_name: "AirPlay".into(),
-                                                                peer_ip: Ipv4Addr::LOCALHOST,
-                                                                protocol: CastProtocol::AirPlay,
-                                                                media_title: "Screen Mirroring"
-                                                                    .into(),
-                                                                volume_pct: 80,
-                                                                paused: false,
-                                                                is_receiving: true,
-                                                            });
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                    }
-                                    true
-                                })
-                                .unwrap_or(false);
-                            if !keep {
-                                break;
-                            }
-                        }
-                    }));
-                    return;
-                }
-                Err(err) => {
-                    companion_fallback_err = Some(err);
-                }
-            }
-        }
+    fn start_builtin_receiver_server(
+        &mut self,
+        next: ReceiverMode,
+        fallback_err: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(srv) = &self.receiver_server {
             srv.set_mode(next);
             srv.set_pin(Some(self.receiver.pin_code.clone()));
-            if let Some(err) = companion_fallback_err {
+            if let Some(err) = fallback_err {
                 self.set_banner(err, true);
             } else {
                 self.banner = None;
@@ -643,7 +618,8 @@ impl CastView {
             Ok(srv) => {
                 srv.set_pin(Some(self.receiver.pin_code.clone()));
                 self.receiver_server = Some(srv);
-                if let Some(err) = companion_fallback_err {
+                self.decoding_frame = false;
+                if let Some(err) = fallback_err {
                     self.set_banner(err, true);
                 } else {
                     self.banner = None;
@@ -702,12 +678,17 @@ impl CastView {
                                                         protocol: CastProtocol::AirPlay,
                                                     });
                                             } else {
+                                                let safe_title = sanitize_ui_text(&url, 128);
                                                 view.receiver.active_session =
                                                     Some(ActiveSession {
                                                         peer_name: format!("{peer_ip}"),
                                                         peer_ip,
                                                         protocol: CastProtocol::AirPlay,
-                                                        media_title: url,
+                                                        media_title: if safe_title.is_empty() {
+                                                            "AirPlay".into()
+                                                        } else {
+                                                            safe_title
+                                                        },
                                                         volume_pct: 80,
                                                         paused: false,
                                                         is_receiving: true,
@@ -730,16 +711,27 @@ impl CastView {
                                         }
                                     }
                                 }
-                                if let Some((peer_ip, bytes)) = latest_photo {
+                                if !view.decoding_frame
+                                    && let Some((peer_ip, bytes)) = latest_photo
+                                {
+                                    view.decoding_frame = true;
+                                    let gen_id = view.mirror_gen;
+                                    view.last_received_jpeg = Some(bytes.clone());
                                     cx.spawn(async move |this, cx| {
                                         let decoded = cx
                                             .background_executor()
                                             .spawn(async move { decode_to_render_image(&bytes) })
                                             .await;
-                                        if let Some(frame) = decoded {
-                                            let _ = this.update(cx, |v, cx| {
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.decoding_frame = false;
+                                            if v.mirror_gen != gen_id
+                                                || v.receiver.mode == ReceiverMode::Off
+                                            {
+                                                return;
+                                            }
+                                            if let Some(frame) = decoded {
                                                 let title = format!("AirPlay — {peer_ip}");
-                                                v.present_received_frame(frame, &title, cx);
+                                                v.present_received_frame(frame, &title, false, cx);
                                                 v.receiver.active_session = Some(ActiveSession {
                                                     peer_name: format!("{peer_ip}"),
                                                     peer_ip,
@@ -750,8 +742,8 @@ impl CastView {
                                                     is_receiving: true,
                                                 });
                                                 cx.notify();
-                                            });
-                                        }
+                                            }
+                                        });
                                     })
                                     .detach();
                                 }
@@ -774,14 +766,158 @@ impl CastView {
         }
     }
 
+    fn set_receiver_mode(&mut self, next: ReceiverMode, cx: &mut Context<Self>) {
+        self.receiver_gen = self.receiver_gen.wrapping_add(1);
+        let rgen = self.receiver_gen;
+        self.receiver.set_mode(next);
+        self.receiver.active_session = None;
+        self.receiver.pending_consent = None;
+        self.close_mirror_window(cx);
+
+        if next == ReceiverMode::Off {
+            self._receiver_poll_task = None;
+            let old_comp = self.companion_receiver.take();
+            let old_srv = self.receiver_server.take();
+            if old_comp.is_some() || old_srv.is_some() {
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Some(mut comp) = old_comp {
+                            comp.stop();
+                        }
+                        if let Some(mut srv) = old_srv {
+                            srv.shutdown();
+                        }
+                    })
+                    .detach();
+            }
+            self.banner = None;
+            return;
+        }
+
+        if let Some(bin) = find_companion_binary() {
+            self._receiver_poll_task = None;
+            let old_srv = self.receiver_server.take();
+            let old_comp = self.companion_receiver.take();
+            let pin_code = self.receiver.pin_code.clone();
+            self.banner = None;
+            cx.spawn(async move |this, cx| {
+                let start_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(mut srv) = old_srv {
+                            srv.shutdown();
+                        }
+                        if let Some(mut old) = old_comp {
+                            old.stop();
+                        }
+                        CompanionReceiver::start(&bin, "RenkuOS", next, Some(pin_code.as_str()))
+                    })
+                    .await;
+
+                let _ = this.update(cx, |view, cx| {
+                    if view.receiver_gen != rgen {
+                        if let Ok(mut stale_comp) = start_res {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    stale_comp.stop();
+                                })
+                                .detach();
+                        }
+                        return;
+                    }
+                    match start_res {
+                        Ok(comp) => {
+                            view.companion_receiver = Some(comp);
+                            view.decoding_frame = false;
+                            view.banner = None;
+                            view._receiver_poll_task = Some(cx.spawn(async move |this, cx| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(33))
+                                        .await;
+                                    let keep = this
+                                        .update(cx, |view, cx| {
+                                            let Some(comp) = &view.companion_receiver else {
+                                                return false;
+                                            };
+                                            if comp.take_stream_ended() {
+                                                view.receiver.active_session = None;
+                                                view.close_mirror_window(cx);
+                                                cx.notify();
+                                                return true;
+                                            }
+                                            if !view.decoding_frame
+                                                && let Some(bytes) = comp.try_recv_latest_frame()
+                                            {
+                                                view.decoding_frame = true;
+                                                let gen_id = view.mirror_gen;
+                                                view.last_received_jpeg = Some(bytes.clone());
+                                                cx.spawn(async move |this, cx| {
+                                                    let decoded = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            decode_to_render_image(&bytes)
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |v, cx| {
+                                                        v.decoding_frame = false;
+                                                        if v.mirror_gen != gen_id {
+                                                            return;
+                                                        }
+                                                        if let Some(frame) = decoded {
+                                                            v.present_received_frame(
+                                                                frame,
+                                                                "AirPlay — RenkuOS",
+                                                                false,
+                                                                cx,
+                                                            );
+                                                            if v.receiver.active_session.is_none() {
+                                                                v.receiver.active_session =
+                                                                    Some(ActiveSession {
+                                                                        peer_name: "AirPlay".into(),
+                                                                        peer_ip: Ipv4Addr::LOCALHOST,
+                                                                        protocol: CastProtocol::AirPlay,
+                                                                        media_title: "Screen Mirroring"
+                                                                            .into(),
+                                                                        volume_pct: 80,
+                                                                        paused: false,
+                                                                        is_receiving: true,
+                                                                    });
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            }
+                                            true
+                                        })
+                                        .unwrap_or(false);
+                                    if !keep {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        Err(err) => {
+                            view.start_builtin_receiver_server(next, Some(err), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.start_builtin_receiver_server(next, None, cx);
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if self.pin_prompt_device.is_some() && self.active_tab == CastTab::Sender {
             if key == "escape" {
-                self.pin_prompt_device = None;
-                self.pin_input.clear();
-                self.pin_error = None;
-                self.pending_hap = None;
+                self.cancel_pin_prompt();
                 cx.notify();
                 return;
             }
@@ -1194,11 +1330,6 @@ impl CastView {
         } else {
             self.tr("Pair")
         };
-        let pair_action = if can_pair {
-            DialogAction::primary(pair_label)
-        } else {
-            DialogAction::standard(pair_label).with_enabled(false)
-        };
         let spec = DialogSpec::new(self.tr("Enter AirPlay PIN"))
             .subtitle(format!(
                 "{} ({})",
@@ -1208,7 +1339,7 @@ impl CastView {
             .error(self.pin_error.clone())
             .width(340.0)
             .action(DialogAction::standard(self.tr("Cancel")))
-            .action(pair_action);
+            .action(DialogAction::primary(pair_label).with_enabled(can_pair));
 
         let view_entity = cx.entity().clone();
         Some(
@@ -1224,13 +1355,7 @@ impl CastView {
                         window.focus(&this.focus_handle, cx);
                         match idx {
                             0 => {
-                                this.connect_gen = this.connect_gen.wrapping_add(1);
-                                this.connecting_ip = None;
-                                this.pin_prompt_device = None;
-                                this.pin_input.clear();
-                                this.pin_error = None;
-                                this.pending_hap = None;
-                                this.banner = None;
+                                this.cancel_pin_prompt();
                                 cx.notify();
                             }
                             1 if this.connecting_ip.is_none() && pin_cb.len() == 4 => {
@@ -1643,8 +1768,8 @@ impl CastView {
                             })),
                     ),
             )
-            // Progressive disclosure: only show PIN + waiting state when receiver is enabled
-            .children(is_enabled.then(|| {
+            // Progressive disclosure: only show Pairing PIN card in Ask First mode
+            .children((self.receiver.mode == ReceiverMode::AskFirst).then(|| {
                 div()
                     .p(px(14.0))
                     .rounded(px(10.0))
@@ -1799,10 +1924,30 @@ impl CastView {
                             .text_xs()
                             .text_color(rgb(0xFFFFFF))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(bytes) = this.last_received_jpeg.clone()
-                                    && let Some(frame) = decode_to_render_image(&bytes)
-                                {
-                                    this.present_received_frame(frame, "AirPlay — RenkuOS", cx);
+                                if let Some(bytes) = this.last_received_jpeg.clone() {
+                                    let gen_id = this.mirror_gen;
+                                    this.mirror_window_dismissed = false;
+                                    cx.spawn(async move |this, cx| {
+                                        let decoded = cx
+                                            .background_executor()
+                                            .spawn(async move { decode_to_render_image(&bytes) })
+                                            .await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            if v.mirror_gen != gen_id {
+                                                return;
+                                            }
+                                            if let Some(frame) = decoded {
+                                                v.present_received_frame(
+                                                    frame,
+                                                    "AirPlay — RenkuOS",
+                                                    true,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                 }
                             }))
                             .child(self.tr("Show Window"))
@@ -1851,19 +1996,39 @@ fn decode_to_render_image(bytes: &[u8]) -> Option<DecodedFrame> {
     })
 }
 
-fn format_backoff_hint(err: &str) -> String {
+fn sanitize_ui_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn redact_stream_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return format!("{scheme}://{host}/<redacted>/screen.mjpg");
+    }
+    "<redacted>".into()
+}
+
+fn format_backoff_hint_with(err: &str, tr: impl Fn(&'static str) -> String) -> String {
     if let Some(rest) = err.split("retry after ").nth(1)
         && let Some(num_str) = rest.split('s').next()
-        && let Ok(secs) = num_str.trim().parse::<u32>()
-        && secs > 0
+        && let Ok(raw_secs) = num_str.trim().parse::<u32>()
+        && raw_secs > 0
     {
+        let secs = raw_secs.min(86_400);
         if secs >= 60 {
             let mins = secs.div_ceil(60);
-            return format!("Device is busy — wait ~{mins} min and try again.");
+            return tr("Device is busy — wait ~{n} min and try again.")
+                .replace("{n}", &mins.to_string());
         }
-        return format!("Device is busy — wait {secs}s and try again.");
+        return tr("Device is busy — wait {n}s and try again.")
+            .replace("{n}", &secs.to_string());
     }
-    "Device is busy — wait a moment and try again.".into()
+    tr("Device is busy — wait a moment and try again.")
 }
 
 fn extract_pin_digit(key: &str, key_char: Option<&str>) -> Option<char> {
@@ -1880,14 +2045,19 @@ fn extract_pin_digit(key: &str, key_char: Option<&str>) -> Option<char> {
     {
         return Some(c);
     }
+    if let Some(rest) = key.strip_prefix("numpad")
+        && rest.len() == 1
+        && let Some(c) = rest.chars().next()
+        && c.is_ascii_digit()
+    {
+        return Some(c);
+    }
     None
 }
 
-fn sender_log(file: &mut Option<std::fs::File>, msg: &str) {
-    use std::io::Write as _;
-    if let Some(f) = file.as_mut() {
-        let _ = writeln!(f, "[sender] {msg}");
-        let _ = f.flush();
+fn sender_log(log: &mut Option<BoundedLog>, msg: &str) {
+    if let Some(l) = log.as_mut() {
+        l.write_line("sender", msg);
     }
 }
 
@@ -1896,12 +2066,7 @@ fn open_real_cast_session(
     pin: Option<&str>,
     pending_hap: Option<PendingHapPairing>,
 ) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
-    let mut slog = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(std::env::temp_dir().join("renku-cast-sender.log"))
-        .ok();
+    let mut slog = BoundedLog::open_private("sender.log");
     sender_log(
         &mut slog,
         &format!(
@@ -1954,17 +2119,24 @@ fn open_real_cast_session(
                         sender_log(&mut slog, "HAP M3->M4 completed on live pending session");
                         c
                     }
-                    Err(e) if e.contains("HAP error [02]") || e.contains("auth rejected") || e.contains("HAP error [03]") => {
+                    Err(e)
+                        if e.contains("HAP error [02]")
+                            || e.contains("HAP error [03]")
+                            || e.contains("proof verification failed")
+                            || e.contains("PIN session expired") =>
+                    {
                         sender_log(&mut slog, &format!("pending finish_with_pin rejected: {e}"));
                         return Err(e);
                     }
                     Err(e) => {
+                        // Pending TCP socket dropped while waiting for PIN; fail closed as
+                        // expired so the user enters the newly displayed TV PIN rather than
+                        // silently re-submitting a stale PIN.
                         sender_log(
                             &mut slog,
-                            &format!("pending session stale ({e}); retrying fresh"),
+                            &format!("pending session closed before M3 ({e}); requesting fresh PIN"),
                         );
-                        AirPlayClient::connect_hap_transient(dev.ip, dev.port, Some(p))
-                            .inspect_err(|e2| sender_log(&mut slog, &format!("fresh HAP failed: {e2}")))?
+                        return Err("AirPlay PIN session expired".into());
                     }
                 },
                 _ => AirPlayClient::connect_hap_transient(dev.ip, dev.port, pin)
@@ -1992,7 +2164,10 @@ fn open_real_cast_session(
             };
             let mut fallback_srv = if !photo_ok {
                 let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
-                sender_log(&mut slog, &format!("falling back to POST /play url={}", srv.mjpeg_url));
+                sender_log(
+                    &mut slog,
+                    &format!("falling back to POST /play url={}", redact_stream_url(&srv.mjpeg_url)),
+                );
                 match client.send_play(&srv.mjpeg_url, 0.0) {
                     Ok(r) if r.status_code < 400 => {
                         sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
@@ -2062,31 +2237,50 @@ fn open_real_cast_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_pin_digit, format_backoff_hint};
+    use super::{extract_pin_digit, format_backoff_hint_with, redact_stream_url, sanitize_ui_text};
 
     #[test]
-    fn extracts_ascii_digits_from_key_char_and_key() {
+    fn extracts_ascii_digits_from_key_char_key_and_numpad() {
         assert_eq!(extract_pin_digit("4", Some("4")), Some('4'));
         // Shifted French AZERTY key where key_char carries the translated digit
         assert_eq!(extract_pin_digit("&", Some("1")), Some('1'));
         assert_eq!(extract_pin_digit("9", None), Some('9'));
+        assert_eq!(extract_pin_digit("numpad7", None), Some('7'));
+        assert_eq!(extract_pin_digit("numpad0", None), Some('0'));
         assert_eq!(extract_pin_digit("a", Some("a")), None);
         assert_eq!(extract_pin_digit("enter", None), None);
     }
 
     #[test]
-    fn formats_hap_backoff_retry_delay_hints() {
+    fn formats_and_clamps_hap_backoff_retry_delay_hints() {
+        let id = |s: &'static str| s.to_string();
         assert_eq!(
-            format_backoff_hint("AirPlay M2 returned HAP error [03] (retry after 815s)"),
+            format_backoff_hint_with("AirPlay M2 returned HAP error [03] (retry after 815s)", id),
             "Device is busy — wait ~14 min and try again."
         );
         assert_eq!(
-            format_backoff_hint("AirPlay M2 returned HAP error [03] (retry after 30s)"),
+            format_backoff_hint_with("AirPlay M2 returned HAP error [03] (retry after 30s)", id),
             "Device is busy — wait 30s and try again."
         );
         assert_eq!(
-            format_backoff_hint("AirPlay M2 returned HAP error [03]"),
+            format_backoff_hint_with("AirPlay M2 returned HAP error [03] (retry after 9999999s)", id),
+            "Device is busy — wait ~1440 min and try again."
+        );
+        assert_eq!(
+            format_backoff_hint_with("AirPlay M2 returned HAP error [03]", id),
             "Device is busy — wait a moment and try again."
+        );
+    }
+
+    #[test]
+    fn redacts_stream_url_token_and_strips_bidi_controls() {
+        assert_eq!(
+            redact_stream_url("http://192.168.86.33:49152/deadbeef01234567/screen.mjpg"),
+            "http://192.168.86.33:49152/<redacted>/screen.mjpg"
+        );
+        assert_eq!(
+            sanitize_ui_text("Video\u{202E}gpj.exe\x07\n", 64),
+            "Videogpj.exe"
         );
     }
 }

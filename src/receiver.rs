@@ -70,10 +70,21 @@ pub fn generate_csprng_pin() -> String {
             }
         }
     }
-    // Fallback if /dev/urandom is somehow unavailable: hash PID + stack address entropy
+    // Fallback if /dev/urandom is somehow unavailable: mix monotonic clock,
+    // wall-clock nanos, atomic counter, and PID into SHA-256.
     use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
     let mut h = Sha256::new();
     h.update(std::process::id().to_le_bytes());
+    h.update(FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(now_nanos.to_le_bytes());
+    h.update(format!("{:?}", Instant::now()).as_bytes());
     let digest = h.finalize();
     let v = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % 10_000;
     format!("{v:04}")

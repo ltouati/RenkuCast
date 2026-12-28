@@ -556,6 +556,14 @@ impl PairVerifyServer {
         ))
     }
 
+    /// Completes HAP `/pair-verify` M3→M4 and derives the encrypted `HapCipher`.
+    ///
+    /// # Security
+    /// This server accepts unauthenticated LAN peers (verifying X25519 DH +
+    /// ChaCha20-Poly1305 authentication and Ed25519 signature framing, without a
+    /// persistent paired-client key registry). Callers MUST only invoke this in
+    /// `ReceiverMode::CurrentNetwork`; `ReceiverMode::AskFirst` MUST reject
+    /// `/pair-verify` and require PIN-authenticated `/pair-setup` instead.
     pub fn finish(self, m3_encrypted: &[u8]) -> Result<(Vec<u8>, HapCipher), String> {
         let pv_cipher = ChaCha20Poly1305::new((&self.encrypt_key).into());
         let nonce_m3: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'3'];

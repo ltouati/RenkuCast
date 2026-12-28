@@ -34,3 +34,6 @@ Show Window	Cast		ウィンドウを表示
 Enter AirPlay PIN	Cast		AirPlay PINを入力
 Incorrect PIN — please try again.	Cast		PINが正しくありません — もう一度お試しください。
 Device is busy — wait a moment and try again.	Cast		デバイスがビジー状態です — しばらく待ってから再試行してください。
+Device is busy — wait ~{n} min and try again.	Cast		デバイスがビジー状態です — 約{n}分待ってから再試行してください。
+Device is busy — wait {n}s and try again.	Cast		デバイスがビジー状態です — {n}秒待ってから再試行してください。
+PIN expired — enter the new code.	Cast		PINの有効期限が切れました — 新しいコードを入力してください。

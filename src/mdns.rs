@@ -63,11 +63,53 @@ pub fn encode_a_announcement(hostname: &str, ip: Ipv4Addr, ttl: u32) -> Result<V
     Ok(buf)
 }
 
-fn device_mac_hex(ip: Ipv4Addr) -> (String, String) {
+pub fn device_mac_hex(ip: Ipv4Addr) -> (String, String) {
     let [a, b, c, d] = ip.octets();
     let colon = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
     let compact = format!("5245{a:02X}{b:02X}{c:02X}{d:02X}");
     (colon, compact)
+}
+
+fn parse_valid_mac_override(raw: &str) -> Option<(String, String)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 17 {
+        return None;
+    }
+    let mut compact = String::with_capacity(12);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i % 3 == 2 {
+            if b != b':' {
+                return None;
+            }
+        } else {
+            if !b.is_ascii_hexdigit() {
+                return None;
+            }
+            compact.push((b as char).to_ascii_uppercase());
+        }
+    }
+    let colon = format!(
+        "{}:{}:{}:{}:{}:{}",
+        &compact[0..2],
+        &compact[2..4],
+        &compact[4..6],
+        &compact[6..8],
+        &compact[8..10],
+        &compact[10..12]
+    );
+    Some((colon, compact))
+}
+
+fn valid_pk_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_features_str(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 22
+        && (s.starts_with("0x") || s.starts_with("0X"))
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'x' || b == b'X' || b == b',')
 }
 
 fn push_rr_header(
@@ -177,6 +219,7 @@ pub struct AirPlayTxtOptions<'a> {
     pub pk_hex: Option<&'a str>,
     pub require_pin: bool,
     pub features_override: Option<&'a str>,
+    pub device_mac_override: Option<&'a str>,
 }
 
 /// Same as [`encode_airplay_announcement`] with an optional 64-hex-char Ed25519
@@ -219,11 +262,22 @@ pub fn encode_airplay_announcement_with_options(
         clean_name.as_str()
     };
     let instance = format!("{label}.{SERVICE_AIRPLAY}");
-    let (mac_colon, _) = device_mac_hex(ip);
+    let (mac_colon, _) = opts
+        .device_mac_override
+        .and_then(parse_valid_mac_override)
+        .unwrap_or_else(|| device_mac_hex(ip));
     let deviceid_kv = format!("deviceid={mac_colon}");
-    let features_kv = format!("features={}", opts.features_override.unwrap_or(AIRPLAY_FEATURES));
+    let features = opts
+        .features_override
+        .filter(|s| valid_features_str(s))
+        .unwrap_or(AIRPLAY_FEATURES);
+    let features_kv = format!("features={features}");
     let pi_kv = format!("pi={AIRPLAY_PI_UUID}");
-    let pk_kv = format!("pk={}", opts.pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    let pk = opts
+        .pk_hex
+        .filter(|s| valid_pk_hex(s))
+        .unwrap_or(DEFAULT_AIRPLAY_PK_HEX);
+    let pk_kv = format!("pk={pk}");
     let pw_kv = if opts.require_pin { "pw=true" } else { "pw=false" };
     // Exact AirPlay Video/Screen-Mirroring/Audio TXT keys required by iOS
     let txt_entries = [
@@ -303,10 +357,21 @@ pub fn encode_raop_announcement_with_options(
     } else {
         clean_name.as_str()
     };
-    let (_, mac_compact) = device_mac_hex(ip);
+    let (_, mac_compact) = opts
+        .device_mac_override
+        .and_then(parse_valid_mac_override)
+        .unwrap_or_else(|| device_mac_hex(ip));
     let instance = format!("{mac_compact}@{label}.{SERVICE_RAOP}");
-    let ft_kv = format!("ft={}", opts.features_override.unwrap_or(AIRPLAY_FEATURES));
-    let pk_kv = format!("pk={}", opts.pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    let features = opts
+        .features_override
+        .filter(|s| valid_features_str(s))
+        .unwrap_or(AIRPLAY_FEATURES);
+    let ft_kv = format!("ft={features}");
+    let pk = opts
+        .pk_hex
+        .filter(|s| valid_pk_hex(s))
+        .unwrap_or(DEFAULT_AIRPLAY_PK_HEX);
+    let pk_kv = format!("pk={pk}");
     let pw_kv = if opts.require_pin { "pw=true" } else { "pw=false" };
     let sf_kv = if opts.require_pin { "sf=0x84" } else { "sf=0x4" };
     let txt_entries = [
@@ -391,6 +456,7 @@ pub fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), String> {
     let start_len = out.len();
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() || label.len() > 63 {
+            out.truncate(start_len);
             return Err(format!("invalid DNS label: {label:?}"));
         }
         out.push(label.len() as u8);
@@ -398,6 +464,7 @@ pub fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), String> {
     }
     out.push(0);
     if out.len().saturating_sub(start_len) > MAX_DNS_NAME_BYTES {
+        out.truncate(start_len);
         return Err("DNS name exceeds RFC 1035 255-byte limit".into());
     }
     Ok(())
@@ -452,7 +519,7 @@ pub fn decode_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), S
             return Err("truncated DNS label".into());
         }
         total_bytes = total_bytes.saturating_add(llen + 1);
-        if total_bytes > MAX_DNS_NAME_BYTES {
+        if total_bytes.saturating_add(1) > MAX_DNS_NAME_BYTES {
             return Err("decoded DNS name exceeds 255-byte RFC 1035 limit".into());
         }
         let label = String::from_utf8_lossy(&packet[pos + 1..pos + 1 + llen]).into_owned();
@@ -826,5 +893,62 @@ mod tests {
         .unwrap();
         assert!(pin_raop.windows(7).any(|w| w == b"pw=true"));
         assert!(pin_raop.windows(7).any(|w| w == b"sf=0x84"));
+    }
+
+    #[test]
+    fn validates_txt_overrides_and_rolls_back_encode_dns_name_on_error() {
+        let ip = Ipv4Addr::new(192, 168, 86, 33);
+        // Invalid pk_hex / features_override / mac_override fall back cleanly to safe defaults
+        let bad_opts = AirPlayTxtOptions {
+            pk_hex: Some("not-a-valid-hex-key\r\n"),
+            require_pin: false,
+            features_override: Some("0xBAD;injected=1"),
+            device_mac_override: Some("ZZ:ZZ:ZZ:ZZ:ZZ:ZZ"),
+        };
+        let pkt = encode_airplay_announcement_with_options(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            bad_opts,
+        )
+        .unwrap();
+        let expected_pk = format!("pk={DEFAULT_AIRPLAY_PK_HEX}");
+        let expected_ft = format!("features={AIRPLAY_FEATURES}");
+        assert!(pkt.windows(expected_pk.len()).any(|w| w == expected_pk.as_bytes()));
+        assert!(pkt.windows(expected_ft.len()).any(|w| w == expected_ft.as_bytes()));
+        assert!(pkt.windows(17).any(|w| w == b"52:45:C0:A8:56:21"));
+
+        // Valid MAC override propagates to both _airplay and _raop
+        let good_opts = AirPlayTxtOptions {
+            device_mac_override: Some("aa:bb:cc:dd:ee:ff"),
+            ..Default::default()
+        };
+        let ap_mac = encode_airplay_announcement_with_options(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            good_opts,
+        )
+        .unwrap();
+        assert!(ap_mac.windows(17).any(|w| w == b"AA:BB:CC:DD:EE:FF"));
+        let raop_mac = encode_raop_announcement_with_options(
+            "RenkuOS",
+            "renkuos.local",
+            ip,
+            7000,
+            120,
+            good_opts,
+        )
+        .unwrap();
+        assert!(raop_mac.windows(13).any(|w| w == b"AABBCCDDEEFF@"));
+
+        // encode_dns_name must roll back buffer on error
+        let mut buf = vec![0xDE, 0xAD];
+        assert!(encode_dns_name("ok..bad", &mut buf).is_err());
+        assert_eq!(buf, vec![0xDE, 0xAD]);
     }
 }

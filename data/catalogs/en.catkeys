@@ -34,3 +34,6 @@ Show Window	Cast		Show Window
 Enter AirPlay PIN	Cast		Enter AirPlay PIN
 Incorrect PIN — please try again.	Cast		Incorrect PIN — please try again.
 Device is busy — wait a moment and try again.	Cast		Device is busy — wait a moment and try again.
+Device is busy — wait ~{n} min and try again.	Cast		Device is busy — wait ~{n} min and try again.
+Device is busy — wait {n}s and try again.	Cast		Device is busy — wait {n}s and try again.
+PIN expired — enter the new code.	Cast		PIN expired — enter the new code.

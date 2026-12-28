@@ -34,3 +34,6 @@ Show Window	Cast		Mostrar ventana
 Enter AirPlay PIN	Cast		Introducir PIN de AirPlay
 Incorrect PIN — please try again.	Cast		PIN incorrecto — inténtalo de nuevo.
 Device is busy — wait a moment and try again.	Cast		El dispositivo está ocupado — espera un momento e inténtalo de nuevo.
+Device is busy — wait ~{n} min and try again.	Cast		El dispositivo está ocupado — espera ~{n} min e inténtalo de nuevo.
+Device is busy — wait {n}s and try again.	Cast		El dispositivo está ocupado — espera {n}s e inténtalo de nuevo.
+PIN expired — enter the new code.	Cast		PIN caducado — introduce el nuevo código.

@@ -7,28 +7,29 @@
 //! FairPlay Screen Mirroring directly from the Cast Receive tab.
 //!
 //! Launches `uxplay` on fixed port 7000 and pairs it with our pure-Rust LAN
-//! Bonjour mDNS announcer (`MacBookPro18,1` laptop icon, matching MAC ID) so
-//! iPhone/macOS discovery works reliably even when Haiku's `mdnsd` does not
+//! Bonjour mDNS announcer (matching MAC ID and live `GET /info` Ed25519 `pk`)
+//! so iPhone/macOS discovery works reliably even when Haiku's `mdnsd` does not
 //! send multicast out the Wi-Fi interface.
 
 #![forbid(unsafe_code)]
 
 use crate::airplay_client::AirPlayClient;
+use crate::hap::csprng_bytes;
 use crate::mdns::{
-    AirPlayTxtOptions, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT,
+    AirPlayTxtOptions, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, device_mac_hex,
     encode_airplay_announcement_with_options, encode_raop_announcement_with_options,
     query_matches_airplay,
 };
-use crate::receiver::is_lan_ipv4;
-use crate::receiver::ReceiverMode;
+use crate::receiver::{ReceiverMode, is_lan_ipv4};
 use crate::receiver_server::detect_lan_ipv4;
-use std::fs::{File, OpenOptions};
+use renku_kit::os_util::{create_private_new_file, open_private_file_trunc, user_home_dir};
+use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,23 +41,108 @@ const COMPANION_PATHS: &[&str] = &[
 const COMPANION_PORT: u16 = 7000;
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 1024;
+const MAX_HEADERS_PER_PART: usize = 16;
+const FRAME_CHUNK_BYTES: usize = 64 * 1024;
 const FRAME_CHANNEL_CAP: usize = 2;
+const MAX_LOG_BYTES: usize = 256 * 1024;
+const PART_DEADLINE: Duration = Duration::from_secs(3);
+const IDLE_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-fn open_companion_log() -> Option<File> {
-    let path = std::env::temp_dir().join("renku-cast-companion.log");
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .ok()
+/// Returns the user-private cache directory (`0o700`) used for ephemeral
+/// companion register files and bounded diagnostic logs.
+pub fn private_cache_dir() -> PathBuf {
+    #[cfg(target_os = "haiku")]
+    {
+        user_home_dir("/boot/home").join("config/cache/renku-cast")
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        user_home_dir("/tmp").join(".cache/renku-cast")
+    }
 }
 
-fn log_line(file: &mut Option<File>, msg: &str) {
-    if let Some(f) = file.as_mut() {
-        let _ = writeln!(f, "[renku-cast] {msg}");
-        let _ = f.flush();
+/// Private (`0o600`), symlink-safe (`O_NOFOLLOW | O_NONBLOCK`), size-capped
+/// diagnostic log writer shared across background threads without locks.
+pub struct BoundedLog {
+    file: File,
+    written: Arc<AtomicUsize>,
+}
+
+impl BoundedLog {
+    pub fn open_private(filename: &str) -> Option<Self> {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+        {
+            return None;
+        }
+        let path = private_cache_dir().join(filename);
+        let file = open_private_file_trunc(&path).ok()?;
+        Some(Self {
+            file,
+            written: Arc::new(AtomicUsize::new(0)),
+        })
     }
+
+    pub fn try_clone(&self) -> Option<Self> {
+        Some(Self {
+            file: self.file.try_clone().ok()?,
+            written: Arc::clone(&self.written),
+        })
+    }
+
+    pub fn write_line(&mut self, tag: &str, msg: &str) {
+        let line = format!("[{tag}] {msg}\n");
+        let len = line.len();
+        let prev = self.written.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) > MAX_LOG_BYTES {
+            return;
+        }
+        let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.flush();
+    }
+}
+
+fn log_line(log: &mut Option<BoundedLog>, msg: &str) {
+    if let Some(l) = log.as_mut() {
+        l.write_line("renku-cast", msg);
+    }
+}
+
+struct RegFileGuard(Option<PathBuf>);
+
+impl RegFileGuard {
+    fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for RegFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn generate_session_boundary() -> Result<String, String> {
+    let rnd: [u8; 8] = csprng_bytes()?;
+    Ok(format!("renku-{}", hex_encode(&rnd)))
 }
 
 /// Returns the path to an installed `uxplay` companion binary, if present.
@@ -104,8 +190,16 @@ impl CompanionReceiver {
         };
 
         let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let [a, b, c, d] = lan_ip.octets();
-        let mac = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+        let (mac, _) = device_mac_hex(lan_ip);
+
+        // Prepare private register file and CSPRNG boundary BEFORE spawning worker threads
+        // so early failures never leak threads or files.
+        let mut reg_guard = if mode == ReceiverMode::AskFirst {
+            RegFileGuard(Some(prepare_empty_register_file()?))
+        } else {
+            RegFileGuard(None)
+        };
+        let boundary = generate_session_boundary()?;
 
         let frame_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
             .map_err(|e| format!("failed to bind companion frame listener: {e}"))?;
@@ -115,11 +209,11 @@ impl CompanionReceiver {
             .port();
         let _ = frame_listener.set_nonblocking(true);
 
-        let mut log_file = open_companion_log();
+        let mut log_file = BoundedLog::open_private("companion.log");
         log_line(
             &mut log_file,
             &format!(
-                "starting uxplay binary={} name={name} lan_ip={lan_ip} mac={mac} port={COMPANION_PORT} frame_port={frame_port} mode={mode:?}",
+                "starting uxplay binary={} name={name} lan_ip={lan_ip} mac={mac} port={COMPANION_PORT} mode={mode:?}",
                 binary.display()
             ),
         );
@@ -129,17 +223,19 @@ impl CompanionReceiver {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(FRAME_CHANNEL_CAP);
         let stop_frames = Arc::clone(&stop);
         let ended_frames = Arc::clone(&stream_ended);
-        let mut frame_log = log_file.as_ref().and_then(|f| f.try_clone().ok());
+        let mut frame_log = log_file.as_ref().and_then(|l| l.try_clone());
+        let boundary_worker = boundary.clone();
         let frame_worker = thread::spawn(move || {
             let mut frame_count: u64 = 0;
             while !stop_frames.load(Ordering::Acquire) {
                 match frame_listener.accept() {
-                    Ok((mut stream, peer)) => {
-                        log_line(&mut frame_log, &format!("frame stream connected from {peer}"));
+                    Ok((mut stream, _peer)) => {
+                        log_line(&mut frame_log, "frame stream connected");
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                         handle_frame_stream(
                             &mut stream,
+                            &boundary_worker,
                             &stop_frames,
                             &frame_tx,
                             &ended_frames,
@@ -157,19 +253,8 @@ impl CompanionReceiver {
         });
 
         let video_sink = format!(
-            "jpegenc quality=70 ! multipartmux boundary=renku ! tcpclientsink host=127.0.0.1 port={frame_port}"
+            "jpegenc quality=70 ! multipartmux boundary={boundary} ! tcpclientsink host=127.0.0.1 port={frame_port}"
         );
-
-        let child_stdout = log_file
-            .as_ref()
-            .and_then(|f| f.try_clone().ok())
-            .map(Stdio::from)
-            .unwrap_or_else(Stdio::null);
-        let child_stderr = log_file
-            .as_ref()
-            .and_then(|f| f.try_clone().ok())
-            .map(Stdio::from)
-            .unwrap_or_else(Stdio::null);
 
         let mut cmd = Command::new(binary);
         // `-p` with no argument selects standard AirPlay ports:
@@ -186,19 +271,18 @@ impl CompanionReceiver {
             .arg("-vsync")
             .arg("no")
             .stdin(Stdio::null())
-            .stdout(child_stdout)
-            .stderr(child_stderr);
-        let mut reg_file: Option<PathBuf> = None;
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         if mode == ReceiverMode::AskFirst {
-            let reg_path = prepare_empty_register_file()?;
             if let Some(p) = pin.filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
             {
                 cmd.arg("-pin").arg(p);
             } else {
                 cmd.arg("-pin");
             }
-            cmd.arg("-reg").arg(&reg_path);
-            reg_file = Some(reg_path);
+            if let Some(reg_path) = reg_guard.path() {
+                cmd.arg("-reg").arg(reg_path);
+            }
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -234,8 +318,9 @@ impl CompanionReceiver {
 
         let stop_bg = Arc::clone(&stop);
         let name_owned = name.to_string();
+        let mac_owned = mac;
         let require_pin = mode == ReceiverMode::AskFirst;
-        let mut mdns_log = log_file.as_ref().and_then(|f| f.try_clone().ok());
+        let mut mdns_log = log_file.as_ref().and_then(|l| l.try_clone());
         let announcer = thread::spawn(move || {
             let safe_host: String = name_owned
                 .chars()
@@ -248,9 +333,19 @@ impl CompanionReceiver {
             } else {
                 format!("{}.local", host_trim.to_ascii_lowercase())
             };
-            let Some(ip) = detect_lan_ipv4() else {
-                return;
+
+            // Wait briefly for a LAN interface if Wi-Fi is still associating.
+            let ip = loop {
+                if stop_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(found) = detect_lan_ipv4() {
+                    break found;
+                }
+                log_line(&mut mdns_log, "waiting for LAN IPv4 before starting mDNS announcer");
+                thread::sleep(Duration::from_millis(500));
             };
+
             let (sock, on_mdns_port) =
                 match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT)) {
                     Ok(s) => (s, true),
@@ -282,6 +377,7 @@ impl CompanionReceiver {
                     pk_hex: live_pk_hex.as_deref(),
                     require_pin,
                     features_override: live_features.as_deref(),
+                    device_mac_override: Some(mac_owned.as_str()),
                 };
                 if let Ok(pkt) = encode_airplay_announcement_with_options(
                     &name_owned,
@@ -350,7 +446,7 @@ impl CompanionReceiver {
             announcer: Some(announcer),
             frame_worker: Some(frame_worker),
             frame_rx,
-            reg_file,
+            reg_file: reg_guard.disarm(),
         })
     }
 
@@ -393,20 +489,37 @@ impl CompanionReceiver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineRead {
+    Line,
+    EofOrStop,
+    TooLong,
+}
+
 /// Reads a single `\n`-terminated header line up to `MAX_HEADER_LINE_BYTES`,
-/// returning `Ok(None)` on EOF or stop signal and `Ok(Some(line))` otherwise.
+/// returning `Ok(LineRead::Line)` when a complete line was read,
+/// `Ok(LineRead::EofOrStop)` on EOF/stop/deadline expiry, or
+/// `Ok(LineRead::TooLong)` if the line exceeded `MAX_HEADER_LINE_BYTES`
+/// (in which case the caller should close the stream rather than splitting it).
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     stop: &AtomicBool,
+    deadline: Instant,
     out: &mut Vec<u8>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<LineRead> {
     out.clear();
     loop {
-        if stop.load(Ordering::Acquire) {
-            return Ok(false);
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Ok(LineRead::EofOrStop);
         }
         let buf = match reader.fill_buf() {
-            Ok([]) => return Ok(!out.is_empty()),
+            Ok([]) => {
+                return Ok(if out.is_empty() {
+                    LineRead::EofOrStop
+                } else {
+                    LineRead::Line
+                });
+            }
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                 continue;
@@ -415,29 +528,35 @@ fn read_line_bounded<R: BufRead>(
             Err(e) => return Err(e),
         };
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let take = (pos + 1).min(MAX_HEADER_LINE_BYTES.saturating_sub(out.len()));
-            out.extend_from_slice(&buf[..take]);
+            if out.len().saturating_add(pos + 1) > MAX_HEADER_LINE_BYTES {
+                reader.consume(pos + 1);
+                out.clear();
+                return Ok(LineRead::TooLong);
+            }
+            out.extend_from_slice(&buf[..=pos]);
             reader.consume(pos + 1);
-            return Ok(true);
+            return Ok(LineRead::Line);
         }
         let avail = buf.len();
-        let take = avail.min(MAX_HEADER_LINE_BYTES.saturating_sub(out.len()));
-        out.extend_from_slice(&buf[..take]);
-        reader.consume(avail);
-        if out.len() >= MAX_HEADER_LINE_BYTES {
-            return Ok(true);
+        if out.len().saturating_add(avail) > MAX_HEADER_LINE_BYTES {
+            reader.consume(avail);
+            out.clear();
+            return Ok(LineRead::TooLong);
         }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
     }
 }
 
 fn read_exact_stoppable<R: Read>(
     reader: &mut R,
     stop: &AtomicBool,
+    deadline: Instant,
     buf: &mut [u8],
 ) -> std::io::Result<bool> {
     let mut read_total = 0;
     while read_total < buf.len() {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
             return Ok(false);
         }
         match reader.read(&mut buf[read_total..]) {
@@ -453,16 +572,53 @@ fn read_exact_stoppable<R: Read>(
     Ok(true)
 }
 
+fn read_jpeg_payload_incremental<R: Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    deadline: Instant,
+    len: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut soi = [0u8; 2];
+    if !read_exact_stoppable(reader, stop, deadline, &mut soi)? {
+        return Ok(None);
+    }
+    if soi != [0xFF, 0xD8] {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "multipart frame missing JPEG SOI marker",
+        ));
+    }
+    let mut jpg = Vec::with_capacity(len.min(FRAME_CHUNK_BYTES));
+    jpg.extend_from_slice(&soi);
+    let mut remaining = len - 2;
+    let mut chunk = [0u8; FRAME_CHUNK_BYTES];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        if !read_exact_stoppable(reader, stop, deadline, &mut chunk[..to_read])? {
+            return Ok(None);
+        }
+        jpg.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
+    }
+    Ok(Some(jpg))
+}
+
 fn handle_frame_stream<R: Read>(
     reader: &mut R,
+    boundary: &str,
     stop: &AtomicBool,
     frame_tx: &SyncSender<Vec<u8>>,
     stream_ended: &AtomicBool,
     total_frames: &mut u64,
-    frame_log: &mut Option<File>,
+    frame_log: &mut Option<BoundedLog>,
 ) {
     let mut session_frames: u64 = 0;
-    parse_multipart_jpeg_stream(reader, stop, |jpg| {
+    parse_multipart_jpeg_stream(reader, boundary, stop, |jpg| {
+        if session_frames == 0 {
+            // Clear any unconsumed end-of-stream flag from an earlier session so
+            // the UI poll task cannot mistake Session 1's end for Session 2's end.
+            stream_ended.store(false, Ordering::Release);
+        }
         session_frames += 1;
         *total_frames += 1;
         if *total_frames <= 5 || total_frames.is_multiple_of(60) {
@@ -478,30 +634,40 @@ fn handle_frame_stream<R: Read>(
     }
 }
 
-/// Parses a `multipartmux boundary=renku` JPEG stream and invokes `on_frame`
-/// for each valid JPEG frame (`<= MAX_FRAME_BYTES`).
+/// Parses a `multipartmux boundary=<boundary>` JPEG stream and invokes `on_frame`
+/// for each valid JPEG frame (`<= MAX_FRAME_BYTES`). Rejects wrong boundaries,
+/// overlong header lines, excessive header counts, and non-JPEG payloads.
 fn parse_multipart_jpeg_stream<R: Read>(
     reader: &mut R,
+    boundary: &str,
     stop: &AtomicBool,
     mut on_frame: impl FnMut(Vec<u8>),
 ) {
-    let mut br = BufReader::with_capacity(64 * 1024, reader);
+    let part_marker = format!("--{boundary}");
+    let close_marker = format!("--{boundary}--");
+    let mut br = BufReader::with_capacity(FRAME_CHUNK_BYTES, reader);
     let mut line = Vec::with_capacity(128);
     while !stop.load(Ordering::Acquire) {
-        match read_line_bounded(&mut br, stop, &mut line) {
-            Ok(true) => {}
+        let idle_deadline = Instant::now() + IDLE_STREAM_TIMEOUT;
+        match read_line_bounded(&mut br, stop, idle_deadline, &mut line) {
+            Ok(LineRead::Line) => {}
             _ => break,
         }
         let trimmed = std::str::from_utf8(&line)
             .unwrap_or("")
             .trim_end_matches(['\r', '\n']);
-        if !trimmed.starts_with("--renku") {
+        if trimmed == close_marker {
+            break;
+        }
+        if trimmed != part_marker {
             continue;
         }
+        let part_deadline = Instant::now() + PART_DEADLINE;
         let mut content_len: Option<usize> = None;
+        let mut header_count = 0usize;
         loop {
-            match read_line_bounded(&mut br, stop, &mut line) {
-                Ok(true) => {}
+            match read_line_bounded(&mut br, stop, part_deadline, &mut line) {
+                Ok(LineRead::Line) => {}
                 _ => return,
             }
             let h = std::str::from_utf8(&line)
@@ -509,6 +675,10 @@ fn parse_multipart_jpeg_stream<R: Read>(
                 .trim_end_matches(['\r', '\n']);
             if h.is_empty() {
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_HEADERS_PER_PART {
+                return;
             }
             if let Some((k, v)) = h.split_once(':')
                 && k.trim().eq_ignore_ascii_case("content-length")
@@ -519,13 +689,8 @@ fn parse_multipart_jpeg_stream<R: Read>(
         if let Some(len) = content_len
             && (4..=MAX_FRAME_BYTES).contains(&len)
         {
-            let mut jpg = vec![0u8; len];
-            match read_exact_stoppable(&mut br, stop, &mut jpg) {
-                Ok(true) => {
-                    if jpg[0] == 0xFF && jpg[1] == 0xD8 {
-                        on_frame(jpg);
-                    }
-                }
+            match read_jpeg_payload_incremental(&mut br, stop, part_deadline, len) {
+                Ok(Some(jpg)) => on_frame(jpg),
                 _ => return,
             }
         }
@@ -539,14 +704,17 @@ impl Drop for CompanionReceiver {
 }
 
 fn prepare_empty_register_file() -> Result<PathBuf, String> {
-    let path = std::env::temp_dir().join(format!("renku-cast-uxplay-{}.reg", std::process::id()));
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| format!("failed to prepare companion pairing register: {e}"))?;
-    Ok(path)
+    let dir = private_cache_dir();
+    for _ in 0..8 {
+        let rnd: [u8; 16] = csprng_bytes()?;
+        let path = dir.join(format!("uxplay-{}.reg", hex_encode(&rnd)));
+        match create_private_new_file(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to prepare companion pairing register: {e}")),
+        }
+    }
+    Err("failed to allocate unique companion pairing register".into())
 }
 
 fn format_features_txt(features: u64) -> String {
@@ -556,8 +724,8 @@ fn format_features_txt(features: u64) -> String {
 }
 
 fn probe_companion_info(port: u16) -> (Option<String>, Option<String>) {
-    for _ in 0..5 {
-        if let Ok(resp) = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port)
+    for _ in 0..4 {
+        if let Ok(resp) = AirPlayClient::probe_info_with_timeout(Ipv4Addr::LOCALHOST, port, PROBE_TIMEOUT)
             && resp.status_code == 200
             && let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&resp.body)
         {
@@ -565,14 +733,7 @@ fn probe_companion_info(port: u16) -> (Option<String>, Option<String>) {
                 .get("pk")
                 .and_then(|v| v.as_data())
                 .filter(|b| b.len() == 32)
-                .map(|pk_bytes| {
-                    let mut hex = String::with_capacity(64);
-                    for b in pk_bytes {
-                        use std::fmt::Write as _;
-                        let _ = write!(&mut hex, "{b:02x}");
-                    }
-                    hex
-                });
+                .map(hex_encode);
             let features = dict
                 .get("features")
                 .and_then(|v| v.as_unsigned_integer())
@@ -581,7 +742,7 @@ fn probe_companion_info(port: u16) -> (Option<String>, Option<String>) {
                 return (pk_hex, features);
             }
         }
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(100));
     }
     (None, None)
 }
@@ -608,36 +769,61 @@ mod tests {
 
     #[test]
     fn parses_multipart_jpeg_stream_and_rejects_oversized_frame() {
+        let boundary = "renku-0123456789abcdef";
         let f1 = b"\xff\xd8\xff\xe0frame1\xff\xd9";
         let f2 = b"\xff\xd8\xff\xe0frame2_longer\xff\xd9";
         let mut stream = Vec::new();
+        // Wrong boundary must be ignored
         stream.extend_from_slice(
             format!(
-                "--renku\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                "--wrong\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                 f1.len()
             )
             .as_bytes(),
         );
         stream.extend_from_slice(f1);
         stream.extend_from_slice(b"\r\n");
-        // Oversized frame must be rejected cleanly without OOM or aborting stream.
-        stream.extend_from_slice(
-            b"--renku\r\nContent-Type: image/jpeg\r\nContent-Length: 999999999\r\n\r\n",
-        );
-        // Valid second frame after a normal boundary
+        // Valid frame 1
         stream.extend_from_slice(
             format!(
-                "--renku\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                "--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                f1.len()
+            )
+            .as_bytes(),
+        );
+        stream.extend_from_slice(f1);
+        stream.extend_from_slice(b"\r\n");
+        // Oversized frame must be skipped cleanly without OOM or aborting stream.
+        stream.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: 999999999\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        // Valid second frame
+        stream.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                 f2.len()
             )
             .as_bytes(),
         );
         stream.extend_from_slice(f2);
         stream.extend_from_slice(b"\r\n");
+        // Closing delimiter ends parsing before any trailing frame
+        stream.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        stream.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                f1.len()
+            )
+            .as_bytes(),
+        );
+        stream.extend_from_slice(f1);
 
         let stop = AtomicBool::new(false);
         let mut frames = Vec::new();
-        parse_multipart_jpeg_stream(&mut stream.as_slice(), &stop, |jpg| {
+        parse_multipart_jpeg_stream(&mut stream.as_slice(), boundary, &stop, |jpg| {
             frames.push(jpg);
         });
         assert_eq!(frames.len(), 2);
@@ -646,12 +832,40 @@ mod tests {
     }
 
     #[test]
-    fn signals_stream_ended_only_after_frames_received() {
+    fn rejects_overlong_header_line_and_non_soi_payload() {
+        let boundary = "renku-deadbeef01020304";
+        let stop = AtomicBool::new(false);
+
+        // Overlong header line (> MAX_HEADER_LINE_BYTES) aborts stream cleanly
+        let mut overlong = Vec::new();
+        overlong.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        overlong.extend_from_slice(&vec![b'X'; MAX_HEADER_LINE_BYTES + 64]);
+        overlong.extend_from_slice(b"\r\nContent-Length: 8\r\n\r\n\xff\xd8\xff\xe0ab\xff\xd9");
+        let mut frames = Vec::new();
+        parse_multipart_jpeg_stream(&mut overlong.as_slice(), boundary, &stop, |jpg| {
+            frames.push(jpg);
+        });
+        assert!(frames.is_empty());
+
+        // Non-JPEG SOI payload claiming 8 MiB must fail immediately on first 2 bytes
+        let fake = format!(
+            "--{boundary}\r\nContent-Length: {MAX_FRAME_BYTES}\r\n\r\nNOTJPEG"
+        );
+        let mut frames2 = Vec::new();
+        parse_multipart_jpeg_stream(&mut fake.as_bytes(), boundary, &stop, |jpg| {
+            frames2.push(jpg);
+        });
+        assert!(frames2.is_empty());
+    }
+
+    #[test]
+    fn signals_stream_ended_only_after_frames_and_clears_on_session_2() {
+        let boundary = "renku-cafebabe11223344";
         let f1 = b"\xff\xd8\xff\xe0frame1\xff\xd9";
         let mut with_frame = Vec::new();
         with_frame.extend_from_slice(
             format!(
-                "--renku\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                "--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                 f1.len()
             )
             .as_bytes(),
@@ -663,7 +877,15 @@ mod tests {
         let ended = AtomicBool::new(false);
         let (tx, rx) = mpsc::sync_channel(2);
         let mut total = 0u64;
-        handle_frame_stream(&mut with_frame.as_slice(), &stop, &tx, &ended, &mut total, &mut None);
+        handle_frame_stream(
+            &mut with_frame.as_slice(),
+            boundary,
+            &stop,
+            &tx,
+            &ended,
+            &mut total,
+            &mut None,
+        );
         assert_eq!(total, 1);
         let dummy = CompanionReceiver {
             child: None,
@@ -678,20 +900,42 @@ mod tests {
         // Stale buffered frame from the ended session must be drained so it cannot re-open the window.
         assert!(dummy.try_recv_latest_frame().is_none());
 
+        // Starting Session 2 while an unconsumed `stream_ended` flag is true must clear it first.
+        let ended_race = AtomicBool::new(true);
+        let mut seen_during_s2 = true;
+        parse_multipart_jpeg_stream(&mut with_frame.as_slice(), boundary, &stop, |_| {
+            ended_race.store(false, Ordering::Release);
+            seen_during_s2 = ended_race.load(Ordering::Acquire);
+        });
+        assert!(!seen_during_s2);
+
         // Empty disconnect (no frames) must not falsely signal stream ended.
         ended.store(false, Ordering::Release);
         let empty: &[u8] = b"";
-        handle_frame_stream(&mut &empty[..], &stop, &tx, &ended, &mut total, &mut None);
+        handle_frame_stream(
+            &mut &empty[..],
+            boundary,
+            &stop,
+            &tx,
+            &ended,
+            &mut total,
+            &mut None,
+        );
         assert!(!ended.load(Ordering::Acquire));
     }
 
     #[test]
-    fn formats_live_airplay_features_and_creates_empty_register_file() {
+    fn formats_live_airplay_features_and_creates_private_register_file() {
         assert_eq!(format_features_txt(0x5A7F_FEE6), "0x5A7FFEE6,0x0");
         assert_eq!(format_features_txt(0x527F_FEE6), "0x527FFEE6,0x0");
         let reg = prepare_empty_register_file().expect("register file");
         assert!(reg.is_file());
         assert_eq!(std::fs::metadata(&reg).unwrap().len(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&reg).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_file(reg);
     }
 }

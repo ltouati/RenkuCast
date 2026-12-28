@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const PENDING_HAP_TTL: Duration = Duration::from_secs(90);
 const MAX_RTSP_RESP_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
@@ -57,12 +58,16 @@ pub struct PendingHapPairing {
     client: AirPlayClient,
     salt: Vec<u8>,
     server_b: Vec<u8>,
+    created_at: Instant,
 }
 
 impl PendingHapPairing {
     /// Completes HAP Pair-Setup M3→M4 using the user-entered 4-digit `pin` and
     /// upgrades the connection to an encrypted `HapCipher` RTSP channel.
     pub fn finish_with_pin(mut self, pin: &str) -> Result<AirPlayClient, String> {
+        if self.created_at.elapsed() > PENDING_HAP_TTL {
+            return Err("AirPlay PIN session expired".into());
+        }
         let priv_a: [u8; 32] = csprng_bytes()?;
         let effective_pin = if pin.is_empty() { "3939" } else { pin };
         let srp = srp_client_step(
@@ -92,8 +97,11 @@ impl PendingHapPairing {
             return Err(format!("AirPlay /pair-setup M3 failed: {}", m4.status_line));
         }
         let m4_tlv = tlv8_decode(&m4.body)?;
-        if let Some(err) = tlv8_find(&m4_tlv, TLV_ERROR) {
-            return Err(format!("AirPlay M4 auth rejected (HAP error {:02x?})", err));
+        if let Some(err_msg) = format_hap_tlv_error("M4", &m4_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m4_tlv, TLV_STATE) != Some(&[0x04][..]) {
+            return Err("AirPlay M4 returned unexpected TLV state".into());
         }
         let server_m2 =
             tlv8_find(&m4_tlv, TLV_PROOF).ok_or("AirPlay M4 missing server proof M2")?;
@@ -136,16 +144,26 @@ impl AirPlayClient {
 
     /// Probes `GET /info RTSP/1.0` on a LAN AirPlay receiver.
     pub fn probe_info(ip: Ipv4Addr, port: u16) -> Result<RtspResponse, String> {
+        Self::probe_info_with_timeout(ip, port, CONNECT_TIMEOUT)
+    }
+
+    /// Probes `GET /info RTSP/1.0` on a LAN AirPlay receiver with an explicit
+    /// connect and I/O timeout budget (e.g. fast loopback probing).
+    pub fn probe_info_with_timeout(
+        ip: Ipv4Addr,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<RtspResponse, String> {
         if !is_lan_ipv4(ip) {
             return Err("refused: target IP is not on a private LAN".into());
         }
-        let mut stream = connect_tcp(ip, port)?;
+        let mut stream = connect_tcp_with_timeout(ip, port, timeout)?;
         let req = "GET /info RTSP/1.0\r\nCSeq: 1\r\nX-Apple-ProtocolVersion: 1\r\nUser-Agent: AirPlay/320.20\r\n\r\n";
         stream
             .write_all(req.as_bytes())
             .map_err(|e| format!("RTSP /info write failed: {e}"))?;
         let mut buf = Vec::with_capacity(1024);
-        read_rtsp_response(&mut stream, &mut buf)
+        read_rtsp_response_with_timeout(&mut stream, &mut buf, timeout)
     }
 
     /// Starts HAP Transient Pairing (M1→M2) and holds the TCP session open so an
@@ -193,14 +211,11 @@ impl AirPlayClient {
         }
 
         let m2_tlv = tlv8_decode(&m2.body)?;
-        if let Some(err) = tlv8_find(&m2_tlv, TLV_ERROR) {
-            if let Some(secs) = parse_retry_delay_secs(&m2_tlv) {
-                return Err(format!(
-                    "AirPlay M2 returned HAP error {:02x?} (retry after {secs}s)",
-                    err
-                ));
-            }
-            return Err(format!("AirPlay M2 returned HAP error {:02x?}", err));
+        if let Some(err_msg) = format_hap_tlv_error("M2", &m2_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m2_tlv, TLV_STATE) != Some(&[0x02][..]) {
+            return Err("AirPlay M2 returned unexpected TLV state".into());
         }
         let salt = tlv8_find(&m2_tlv, TLV_SALT)
             .ok_or("AirPlay M2 missing SRP salt")?
@@ -213,6 +228,7 @@ impl AirPlayClient {
             client,
             salt,
             server_b,
+            created_at: Instant::now(),
         })
     }
 
@@ -338,7 +354,7 @@ impl AirPlayClient {
         body: &[u8],
     ) -> Result<RtspResponse, String> {
         if let Some(cipher) = self.cipher.as_mut() {
-            self.cseq += 1;
+            self.cseq = self.cseq.wrapping_add(1);
             let raw = format_wire(protocol, method, uri, self.cseq, headers, body)?;
             let wire = cipher.encrypt_blocks(&raw)?;
             self.stream
@@ -368,12 +384,24 @@ impl AirPlayClient {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<RtspResponse, String> {
-        self.cseq += 1;
+        self.cseq = self.cseq.wrapping_add(1);
         let raw = format_wire(protocol, method, uri, self.cseq, headers, body)?;
         self.stream
             .write_all(&raw)
             .map_err(|e| format!("{protocol} write failed: {e}"))?;
         read_rtsp_response(&mut self.stream, &mut self.read_buf)
+    }
+}
+
+fn format_hap_tlv_error(stage: &str, tlv: &[(u8, Vec<u8>)]) -> Option<String> {
+    let err = tlv8_find(tlv, TLV_ERROR)?;
+    if let Some(secs) = parse_retry_delay_secs(tlv) {
+        Some(format!(
+            "AirPlay {stage} returned HAP error {:02x?} (retry after {secs}s)",
+            err
+        ))
+    } else {
+        Some(format!("AirPlay {stage} returned HAP error {:02x?}", err))
     }
 }
 
@@ -388,16 +416,35 @@ fn parse_retry_delay_secs(tlv: &[(u8, Vec<u8>)]) -> Option<u32> {
 }
 
 fn connect_tcp(ip: Ipv4Addr, port: u16) -> Result<TcpStream, String> {
+    connect_tcp_with_timeout(ip, port, CONNECT_TIMEOUT)
+}
+
+fn connect_tcp_with_timeout(
+    ip: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
     let addr = SocketAddrV4::new(ip, port);
-    let stream = TcpStream::connect_timeout(&addr.into(), CONNECT_TIMEOUT)
+    let stream = TcpStream::connect_timeout(&addr.into(), timeout)
         .map_err(|e| format!("TCP connect {addr} failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let io_timeout = timeout.max(Duration::from_millis(100));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     Ok(stream)
 }
 
 fn has_ctl(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn has_ctl_or_space(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+
+fn valid_header_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn format_wire(
@@ -408,8 +455,8 @@ fn format_wire(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if method.is_empty() || uri.is_empty() || has_ctl(method) || has_ctl(uri) {
-        return Err("illegal control character in RTSP request line".into());
+    if method.is_empty() || uri.is_empty() || has_ctl_or_space(method) || has_ctl_or_space(uri) {
+        return Err("illegal character in RTSP request line".into());
     }
     let mut out = if protocol == "HTTP/1.1" {
         format!("{method} {uri} HTTP/1.1\r\nUser-Agent: MediaControl/1.0\r\n")
@@ -417,8 +464,8 @@ fn format_wire(
         format!("{method} {uri} {protocol}\r\nCSeq: {cseq}\r\nUser-Agent: AirPlay/320.20\r\n")
     };
     for (k, v) in headers {
-        if k.is_empty() || has_ctl(k) || has_ctl(v) {
-            return Err("illegal control character in RTSP header".into());
+        if !valid_header_name(k) || has_ctl(v) {
+            return Err("illegal character in RTSP header".into());
         }
         out.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -477,17 +524,50 @@ fn parse_rtsp_response(buf: &[u8]) -> Result<Option<(RtspResponse, usize)>, Stri
     )))
 }
 
+fn read_exact_until(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    label: &str,
+) -> Result<(), String> {
+    let mut read_total = 0;
+    while read_total < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("{label} timed out"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buf[read_total..]) {
+            Ok(0) => return Err(format!("unexpected EOF during {label}")),
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{label} failed: {e}")),
+        }
+    }
+    Ok(())
+}
+
 fn read_rtsp_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<RtspResponse, String> {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    read_rtsp_response_with_timeout(stream, buf, IO_TIMEOUT)
+}
+
+fn read_rtsp_response_with_timeout(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<RtspResponse, String> {
+    let deadline = Instant::now() + timeout;
     let mut tmp = [0u8; 2048];
     loop {
         if let Some((resp, consumed)) = parse_rtsp_response(buf)? {
             buf.drain(..consumed);
             return Ok(resp);
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("RTSP response timed out".into());
         }
+        let _ = stream.set_read_timeout(Some(remaining));
         let n = stream
             .read(&mut tmp)
             .map_err(|e| format!("RTSP read failed: {e}"))?;
@@ -516,18 +596,14 @@ fn read_encrypted_rtsp_response(
             return Err("encrypted RTSP response timed out".into());
         }
         let mut len_buf = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf)
-            .map_err(|e| format!("encrypted RTSP length read failed: {e}"))?;
+        read_exact_until(stream, &mut len_buf, deadline, "encrypted RTSP length read")?;
         let block_len = u16::from_le_bytes(len_buf) as usize;
         if block_len == 0 || block_len > crate::hap::HAP_BLOCK_MAX {
             return Err("invalid encrypted RTSP block length".into());
         }
         let mut frame = vec![0u8; 2 + block_len + 16];
         frame[0..2].copy_from_slice(&len_buf);
-        stream
-            .read_exact(&mut frame[2..])
-            .map_err(|e| format!("encrypted RTSP block read failed: {e}"))?;
+        read_exact_until(stream, &mut frame[2..], deadline, "encrypted RTSP block read")?;
         let dec = cipher.decrypt_blocks(&frame)?;
         if plain.len().saturating_add(dec.len()) > MAX_RTSP_RESP_BYTES {
             return Err("encrypted RTSP response exceeds 64 KiB cap".into());
@@ -605,5 +681,42 @@ mod tests {
         let tlv = tlv8_decode(&[0x07, 0x01, 0x03, 0x08, 0x02, 0x2f, 0x03, 0x06, 0x01, 0x02])
             .unwrap();
         assert_eq!(parse_retry_delay_secs(&tlv), Some(815));
+        assert_eq!(
+            format_hap_tlv_error("M4", &tlv).as_deref(),
+            Some("AirPlay M4 returned HAP error [03] (retry after 815s)")
+        );
+    }
+
+    #[test]
+    fn format_wire_rejects_spaces_and_bad_header_names() {
+        assert!(format_wire("RTSP/1.0", "GET /evil", "/info", 1, &[], &[]).is_err());
+        assert!(format_wire("RTSP/1.0", "GET", "/info HTTP/1.1", 1, &[], &[]).is_err());
+        assert!(format_wire("RTSP/1.0", "GET", "/info", 1, &[("Bad:Name", "1")], &[]).is_err());
+        assert!(format_wire("RTSP/1.0", "GET", "/info", 1, &[("Bad Name", "1")], &[]).is_err());
+        assert!(format_wire("RTSP/1.0", "GET", "/info", 1, &[("X-Test", "ok")], &[]).is_ok());
+    }
+
+    #[test]
+    fn expired_pending_hap_pairing_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+        let pending = PendingHapPairing {
+            client: AirPlayClient {
+                stream,
+                cseq: 1,
+                cipher: None,
+                read_buf: Vec::new(),
+                session_id: "test".into(),
+                photo_seq: 0,
+                peer_ip: Ipv4Addr::LOCALHOST,
+                peer_port: port,
+            },
+            salt: vec![1u8; 16],
+            server_b: vec![2u8; 384],
+            created_at: Instant::now() - Duration::from_secs(120),
+        };
+        let err = pending.finish_with_pin("1234").err().unwrap();
+        assert!(err.contains("expired"));
     }
 }
