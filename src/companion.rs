@@ -32,7 +32,7 @@ const COMPANION_PATHS: &[&str] = &[
     "/boot/system/bin/uxplay",
     "/boot/home/config/non-packaged/bin/uxplay",
 ];
-const COMPANION_PORT: u16 = 7000;
+const COMPANION_PORT: u16 = 7001;
 
 /// Returns the path to an installed `uxplay` companion binary, if present.
 pub fn find_companion_binary() -> Option<PathBuf> {
