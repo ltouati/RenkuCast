@@ -79,12 +79,13 @@ impl CompanionReceiver {
         let mac = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
 
         let mut cmd = Command::new(binary);
+        // `-p` with no argument selects standard AirPlay ports:
+        // TCP 7000 (RTSP/AirPlay control), TCP 7100 (mirror video), UDP 6000/6001/7011.
         cmd.env("UXPLAY_NO_DNSSD", "1")
             .arg("-n")
             .arg(name)
             .arg("-nh")
             .arg("-p")
-            .arg(COMPANION_PORT.to_string())
             .arg("-m")
             .arg(&mac)
             .stdin(Stdio::null())
