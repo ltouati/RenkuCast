@@ -16,6 +16,7 @@ const MAX_DNS_NAME_BYTES: usize = 255;
 pub const SERVICE_AIRPLAY: &str = "_airplay._tcp.local";
 pub const SERVICE_RAOP: &str = "_raop._tcp.local";
 pub const SERVICE_GOOGLECAST: &str = "_googlecast._tcp.local";
+pub const SERVICE_DNSSD_ENUM: &str = "_services._dns-sd._udp.local";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastProtocol {
@@ -58,13 +59,231 @@ pub fn encode_ptr_query(service: &str) -> Result<Vec<u8>, String> {
 pub fn encode_a_announcement(hostname: &str, ip: Ipv4Addr, ttl: u32) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(64);
     buf.extend_from_slice(&[0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0]);
-    encode_dns_name(hostname, &mut buf)?;
-    buf.extend_from_slice(&1u16.to_be_bytes());
-    buf.extend_from_slice(&0x8001u16.to_be_bytes());
-    buf.extend_from_slice(&ttl.to_be_bytes());
-    buf.extend_from_slice(&4u16.to_be_bytes());
-    buf.extend_from_slice(&ip.octets());
+    push_a_rr(&mut buf, hostname, ip, ttl)?;
     Ok(buf)
+}
+
+fn device_mac_hex(ip: Ipv4Addr) -> (String, String) {
+    let [a, b, c, d] = ip.octets();
+    let colon = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+    let compact = format!("5245{a:02X}{b:02X}{c:02X}{d:02X}");
+    (colon, compact)
+}
+
+fn push_rr_header(
+    out: &mut Vec<u8>,
+    name: &str,
+    rtype: u16,
+    cache_flush: bool,
+    ttl: u32,
+    rdata: &[u8],
+) -> Result<(), String> {
+    if rdata.len() > usize::from(u16::MAX) {
+        return Err("DNS RDATA exceeds u16::MAX".into());
+    }
+    encode_dns_name(name, out)?;
+    out.extend_from_slice(&rtype.to_be_bytes());
+    let class: u16 = if cache_flush { 0x8001 } else { 0x0001 };
+    out.extend_from_slice(&class.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(rdata);
+    Ok(())
+}
+
+fn push_ptr_rr(
+    out: &mut Vec<u8>,
+    service: &str,
+    instance: &str,
+    ttl: u32,
+) -> Result<(), String> {
+    let mut rdata = Vec::with_capacity(64);
+    encode_dns_name(instance, &mut rdata)?;
+    push_rr_header(out, service, 12, false, ttl, &rdata)
+}
+
+fn push_srv_rr(
+    out: &mut Vec<u8>,
+    instance: &str,
+    port: u16,
+    target_host: &str,
+    ttl: u32,
+) -> Result<(), String> {
+    let mut rdata = Vec::with_capacity(64);
+    rdata.extend_from_slice(&0u16.to_be_bytes()); // priority
+    rdata.extend_from_slice(&0u16.to_be_bytes()); // weight
+    rdata.extend_from_slice(&port.to_be_bytes());
+    encode_dns_name(target_host, &mut rdata)?;
+    push_rr_header(out, instance, 33, true, ttl, &rdata)
+}
+
+fn push_txt_rr(
+    out: &mut Vec<u8>,
+    instance: &str,
+    entries: &[&str],
+    ttl: u32,
+) -> Result<(), String> {
+    let mut rdata = Vec::with_capacity(256);
+    for entry in entries {
+        if entry.len() > 255 {
+            return Err("TXT entry exceeds 255 bytes".into());
+        }
+        rdata.push(entry.len() as u8);
+        rdata.extend_from_slice(entry.as_bytes());
+    }
+    push_rr_header(out, instance, 16, true, ttl, &rdata)
+}
+
+fn push_a_rr(out: &mut Vec<u8>, hostname: &str, ip: Ipv4Addr, ttl: u32) -> Result<(), String> {
+    push_rr_header(out, hostname, 1, true, ttl, &ip.octets())
+}
+
+fn sanitize_mdns_label(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        let mapped = if ch == '.' { ' ' } else { ch };
+        if out.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out.trim().to_string()
+}
+
+/// Encodes a complete Apple AirPlay Bonjour mDNS response (`PTR` + `SRV` + `TXT` + `A`)
+/// so iOS Screen Mirroring and macOS AirPlay discover this receiver on LAN.
+/// Pass `ttl = 0` to emit an RFC 6762 goodbye packet (omitting shared DNS-SD enum).
+pub fn encode_airplay_announcement(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+) -> Result<Vec<u8>, String> {
+    let clean_name = sanitize_mdns_label(device_name, 63);
+    let label = if clean_name.is_empty() {
+        "RenkuOS"
+    } else {
+        clean_name.as_str()
+    };
+    let instance = format!("{label}.{SERVICE_AIRPLAY}");
+    let (mac_colon, _) = device_mac_hex(ip);
+    let deviceid_kv = format!("deviceid={mac_colon}");
+    // Standard AirPlay Video/Photo/Screen-Mirroring/Audio TXT keys required by iOS
+    let txt_entries = [
+        deviceid_kv.as_str(),
+        "features=0x5A7FFFF7,0x1E",
+        "flags=0x4",
+        "model=AppleTV3,2",
+        "srcvers=220.68",
+        "vv=2",
+        "pk=b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7",
+    ];
+
+    let include_enum = ttl > 0;
+    let ancount: u8 = if include_enum { 5 } else { 4 };
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(&[0, 0, 0x84, 0x00, 0, 0, 0, ancount, 0, 0, 0, 0]);
+    if include_enum {
+        push_ptr_rr(&mut buf, SERVICE_DNSSD_ENUM, SERVICE_AIRPLAY, ttl)?;
+    }
+    push_ptr_rr(&mut buf, SERVICE_AIRPLAY, &instance, ttl)?;
+    push_srv_rr(&mut buf, &instance, port, hostname, ttl)?;
+    push_txt_rr(&mut buf, &instance, &txt_entries, ttl)?;
+    push_a_rr(&mut buf, hostname, ip, ttl)?;
+    Ok(buf)
+}
+
+/// Encodes a complete `_raop._tcp.local` (AirPlay Audio) Bonjour mDNS response
+/// (`PTR` + `SRV` + `TXT` + `A`) so iOS Control Center audio picker also lists this receiver.
+pub fn encode_raop_announcement(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+) -> Result<Vec<u8>, String> {
+    // 13-byte `<12-hex>@` prefix leaves 50 UTF-8 bytes for the RFC 1035 63-byte label cap.
+    let clean_name = sanitize_mdns_label(device_name, 50);
+    let label = if clean_name.is_empty() {
+        "RenkuOS"
+    } else {
+        clean_name.as_str()
+    };
+    let (_, mac_compact) = device_mac_hex(ip);
+    let instance = format!("{mac_compact}@{label}.{SERVICE_RAOP}");
+    let txt_entries = [
+        "ch=2",
+        "cn=0,1,2,3",
+        "et=0,3,5",
+        "md=0,1,2",
+        "sr=44100",
+        "ss=16",
+        "tp=UDP",
+        "vn=65537",
+        "vs=220.68",
+        "am=AppleTV3,2",
+        "sf=0x4",
+        "vv=2",
+    ];
+
+    let include_enum = ttl > 0;
+    let ancount: u8 = if include_enum { 5 } else { 4 };
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(&[0, 0, 0x84, 0x00, 0, 0, 0, ancount, 0, 0, 0, 0]);
+    if include_enum {
+        push_ptr_rr(&mut buf, SERVICE_DNSSD_ENUM, SERVICE_RAOP, ttl)?;
+    }
+    push_ptr_rr(&mut buf, SERVICE_RAOP, &instance, ttl)?;
+    push_srv_rr(&mut buf, &instance, port, hostname, ttl)?;
+    push_txt_rr(&mut buf, &instance, &txt_entries, ttl)?;
+    push_a_rr(&mut buf, hostname, ip, ttl)?;
+    Ok(buf)
+}
+
+/// Returns `true` if `packet` is an mDNS query asking for AirPlay, RAOP,
+/// DNS-SD service enumeration, or our local `hostname`.
+pub fn query_matches_airplay(packet: &[u8], hostname: &str) -> bool {
+    if packet.len() < 12 || packet.len() > MAX_MDNS_PACKET_BYTES {
+        return false;
+    }
+    // Must be a Query (QR bit == 0)
+    if (packet[2] & 0x80) != 0 {
+        return false;
+    }
+    let host_lower = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let qdcount = (u16::from_be_bytes([packet[4], packet[5]]) as usize).min(16);
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Ok((qname, next)) = decode_dns_name(packet, pos) else {
+            return false;
+        };
+        let Some(after) = next.checked_add(4) else {
+            return false;
+        };
+        if after > packet.len() {
+            return false;
+        }
+        let lower = qname.trim_end_matches('.').to_ascii_lowercase();
+        let matches_svc = |svc: &str| {
+            lower == svc
+                || lower
+                    .strip_suffix(svc)
+                    .is_some_and(|p| p.ends_with('.'))
+        };
+        if matches_svc(SERVICE_AIRPLAY)
+            || matches_svc(SERVICE_RAOP)
+            || lower == SERVICE_DNSSD_ENUM
+            || lower == host_lower
+        {
+            return true;
+        }
+        pos = after;
+    }
+    false
 }
 
 pub fn encode_dns_name(name: &str, out: &mut Vec<u8>) -> Result<(), String> {
@@ -453,5 +672,31 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].protocol, CastProtocol::AirPlay);
         assert_eq!(out[0].name, "Bureau");
+    }
+
+    #[test]
+    fn encodes_full_airplay_and_raop_bonjour_announcements_and_matches_queries() {
+        let ip = Ipv4Addr::new(192, 168, 86, 33);
+        let airplay_pkt = encode_airplay_announcement("RenkuOS", "renkuos.local", ip, 7000, 120)
+            .unwrap();
+        let parsed = parse_mdns_response(&airplay_pkt, ip).expect("parse airplay announcement");
+        assert_eq!(parsed.protocol, CastProtocol::AirPlay);
+        assert_eq!(parsed.name, "RenkuOS");
+        assert_eq!(parsed.port, 7000);
+        assert!(airplay_pkt.windows(9).any(|w| w == b"deviceid="));
+        assert!(airplay_pkt.windows(9).any(|w| w == b"features="));
+        assert!(airplay_pkt.windows(8).any(|w| w == b"srcvers="));
+
+        let raop_pkt = encode_raop_announcement("RenkuOS", "renkuos.local", ip, 7000, 120).unwrap();
+        let parsed_raop = parse_mdns_response(&raop_pkt, ip).expect("parse raop announcement");
+        assert_eq!(parsed_raop.protocol, CastProtocol::RaopAudio);
+        assert_eq!(parsed_raop.name, "RenkuOS");
+
+        let q_airplay = encode_ptr_query(SERVICE_AIRPLAY).unwrap();
+        assert!(query_matches_airplay(&q_airplay, "renkuos.local"));
+        let q_other = encode_ptr_query("_ipp._tcp.local").unwrap();
+        assert!(!query_matches_airplay(&q_other, "renkuos.local"));
+        // Responses must never be treated as queries
+        assert!(!query_matches_airplay(&airplay_pkt, "renkuos.local"));
     }
 }

@@ -11,7 +11,8 @@
 
 use crate::airplay::{MAX_RTSP_HEADER_BYTES, RtspRequest, constant_time_eq};
 use crate::mdns::{
-    CastProtocol, MDNS_ADDR, MDNS_PORT, encode_a_announcement,
+    CastProtocol, MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement,
+    encode_raop_announcement, query_matches_airplay,
 };
 use crate::receiver::{ReceiverMode, is_lan_ipv4};
 use std::io::{Read, Write};
@@ -79,25 +80,38 @@ impl ReceiverServer {
                 required_pin: None,
                 active_peer: None,
             };
+            let mut mdns_responder = MdnsResponder::new(&device_name, actual_port);
             if state.mode != ReceiverMode::Off {
-                announce_mdns_once(&device_name);
+                mdns_responder.announce(120);
             }
+            let mut last_announce = Instant::now();
             while !stop_bg.load(Ordering::Acquire) {
                 while let Ok(cmd) = ctrl_rx.try_recv() {
                     match cmd {
                         ReceiverControl::SetMode(next) => {
                             let turned_on =
                                 state.mode == ReceiverMode::Off && next != ReceiverMode::Off;
+                            let turned_off =
+                                state.mode != ReceiverMode::Off && next == ReceiverMode::Off;
                             state.mode = next;
-                            if next == ReceiverMode::Off {
+                            if turned_off {
                                 state.active_peer = None;
+                                mdns_responder.stop_advertising();
                             } else if turned_on {
-                                announce_mdns_once(&device_name);
+                                mdns_responder.announce(120);
+                                last_announce = Instant::now();
                             }
                         }
                         ReceiverControl::SetPin(pin) => {
                             state.required_pin = pin;
                         }
+                    }
+                }
+                if state.mode != ReceiverMode::Off {
+                    mdns_responder.poll_and_respond();
+                    if last_announce.elapsed() >= Duration::from_secs(15) {
+                        mdns_responder.announce(120);
+                        last_announce = Instant::now();
                     }
                 }
                 match listener.accept() {
@@ -112,6 +126,9 @@ impl ReceiverServer {
                     }
                     Err(_) => break,
                 }
+            }
+            if state.mode != ReceiverMode::Off {
+                mdns_responder.stop_advertising();
             }
         });
 
@@ -344,26 +361,124 @@ fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-fn announce_mdns_once(device_name: &str) {
-    let Some(lan_ip) = detect_lan_ipv4() else {
-        return;
-    };
-    let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) else {
-        return;
-    };
-    let target = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
-    let safe_host: String = device_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    let host = if safe_host.is_empty() {
-        "renkuos.local".to_string()
-    } else {
-        format!("{safe_host}.local")
-    };
-    if let Ok(pkt) = encode_a_announcement(&host, lan_ip, 120) {
-        let _ = sock.send_to(&pkt, target);
+struct MdnsResponder {
+    device_name: String,
+    hostname: String,
+    port: u16,
+    lan_ip: Option<Ipv4Addr>,
+    sock: Option<UdpSocket>,
+    last_reply: Option<Instant>,
+}
+
+impl MdnsResponder {
+    fn new(device_name: &str, port: u16) -> Self {
+        let safe_host: String = device_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(63)
+            .collect();
+        let trimmed = safe_host.trim_matches('-');
+        let hostname = if trimmed.is_empty() {
+            "renkuos.local".to_string()
+        } else {
+            format!("{}.local", trimmed.to_ascii_lowercase())
+        };
+        Self {
+            device_name: device_name.to_string(),
+            hostname,
+            port,
+            lan_ip: None,
+            sock: None,
+            last_reply: None,
+        }
     }
+
+    fn ensure_socket(&mut self) -> Option<Ipv4Addr> {
+        let current_ip = detect_lan_ipv4()?;
+        if self.lan_ip != Some(current_ip) || self.sock.is_none() {
+            self.lan_ip = Some(current_ip);
+            self.sock = open_mdns_socket(current_ip);
+        }
+        self.sock.is_some().then_some(current_ip)
+    }
+
+    fn announce(&mut self, ttl: u32) {
+        let Some(ip) = self.ensure_socket() else {
+            return;
+        };
+        let Some(ref sock) = self.sock else {
+            return;
+        };
+        let target = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
+        if let Ok(pkt) =
+            encode_airplay_announcement(&self.device_name, &self.hostname, ip, self.port, ttl)
+        {
+            let _ = sock.send_to(&pkt, target);
+        }
+        if let Ok(pkt) =
+            encode_raop_announcement(&self.device_name, &self.hostname, ip, self.port, ttl)
+        {
+            let _ = sock.send_to(&pkt, target);
+        }
+    }
+
+    fn stop_advertising(&mut self) {
+        if self.sock.is_some() {
+            self.announce(0);
+            self.sock = None;
+        }
+    }
+
+    fn poll_and_respond(&mut self) {
+        let Some(ref sock) = self.sock else {
+            return;
+        };
+        let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
+        let mut should_reply = false;
+        for _ in 0..8 {
+            match sock.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if let std::net::SocketAddr::V4(v4) = src
+                        && is_lan_ipv4(*v4.ip())
+                        && query_matches_airplay(&buf[..n], &self.hostname)
+                    {
+                        should_reply = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if should_reply {
+            // RFC 6762 §6: rate-limit multicast responses to at most 1 per second.
+            let throttled = self
+                .last_reply
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+            if !throttled {
+                self.last_reply = Some(Instant::now());
+                self.announce(120);
+            }
+        }
+    }
+}
+
+fn open_mdns_socket(lan_ip: Ipv4Addr) -> Option<UdpSocket> {
+    // Prefer binding UDP 5353 so we receive & answer live iPhone mDNS PTR queries.
+    // Only join multicast when bound to 5353; ephemeral fallback is outbound-only.
+    let (sock, on_mdns_port) =
+        match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT)) {
+            Ok(s) => (s, true),
+            Err(_) => (
+                UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?,
+                false,
+            ),
+        };
+    let _ = sock.set_nonblocking(true);
+    let _ = sock.set_multicast_ttl_v4(255);
+    let _ = sock.set_multicast_loop_v4(false);
+    if on_mdns_port {
+        let _ = sock.join_multicast_v4(&MDNS_ADDR, &lan_ip);
+    }
+    Some(sock)
 }
 
 #[cfg(test)]
