@@ -153,6 +153,11 @@ fn sanitize_mdns_label(raw: &str, max_bytes: usize) -> String {
     out.trim().to_string()
 }
 
+const DEFAULT_AIRPLAY_PK_HEX: &str =
+    "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7";
+const AIRPLAY_FEATURES: &str = "0x5A7FFEE6,0x0";
+const AIRPLAY_PI_UUID: &str = "2e388006-13ba-4041-9a67-25dd4a43d536";
+
 /// Encodes a complete Apple AirPlay Bonjour mDNS response (`PTR` + `SRV` + `TXT` + `A`)
 /// so iOS Screen Mirroring and macOS AirPlay discover this receiver on LAN.
 /// Pass `ttl = 0` to emit an RFC 6762 goodbye packet (omitting shared DNS-SD enum).
@@ -163,6 +168,19 @@ pub fn encode_airplay_announcement(
     port: u16,
     ttl: u32,
 ) -> Result<Vec<u8>, String> {
+    encode_airplay_announcement_with_pk(device_name, hostname, ip, port, ttl, None)
+}
+
+/// Same as [`encode_airplay_announcement`] with an optional 64-hex-char Ed25519
+/// `pk` matching the live receiver's `GET /info` public key.
+pub fn encode_airplay_announcement_with_pk(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+    pk_hex: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let clean_name = sanitize_mdns_label(device_name, 63);
     let label = if clean_name.is_empty() {
         "RenkuOS"
@@ -172,15 +190,20 @@ pub fn encode_airplay_announcement(
     let instance = format!("{label}.{SERVICE_AIRPLAY}");
     let (mac_colon, _) = device_mac_hex(ip);
     let deviceid_kv = format!("deviceid={mac_colon}");
-    // Standard AirPlay Video/Photo/Screen-Mirroring/Audio TXT keys required by iOS
+    let features_kv = format!("features={AIRPLAY_FEATURES}");
+    let pi_kv = format!("pi={AIRPLAY_PI_UUID}");
+    let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
+    // Exact AirPlay Video/Screen-Mirroring/Audio TXT keys required by iOS
     let txt_entries = [
         deviceid_kv.as_str(),
-        "features=0x5A7FFFF7,0x1E",
+        features_kv.as_str(),
         "flags=0x4",
+        "pw=false",
         "model=MacBookPro18,1",
+        pk_kv.as_str(),
+        pi_kv.as_str(),
         "srcvers=220.68",
         "vv=2",
-        "pk=b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7",
     ];
 
     let include_enum = ttl > 0;
@@ -206,6 +229,18 @@ pub fn encode_raop_announcement(
     port: u16,
     ttl: u32,
 ) -> Result<Vec<u8>, String> {
+    encode_raop_announcement_with_pk(device_name, hostname, ip, port, ttl, None)
+}
+
+/// Same as [`encode_raop_announcement`] with an optional 64-hex-char Ed25519 `pk`.
+pub fn encode_raop_announcement_with_pk(
+    device_name: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    port: u16,
+    ttl: u32,
+    pk_hex: Option<&str>,
+) -> Result<Vec<u8>, String> {
     // 13-byte `<12-hex>@` prefix leaves 50 UTF-8 bytes for the RFC 1035 63-byte label cap.
     let clean_name = sanitize_mdns_label(device_name, 50);
     let label = if clean_name.is_empty() {
@@ -215,19 +250,28 @@ pub fn encode_raop_announcement(
     };
     let (_, mac_compact) = device_mac_hex(ip);
     let instance = format!("{mac_compact}@{label}.{SERVICE_RAOP}");
+    let ft_kv = format!("ft={AIRPLAY_FEATURES}");
+    let pk_kv = format!("pk={}", pk_hex.unwrap_or(DEFAULT_AIRPLAY_PK_HEX));
     let txt_entries = [
         "ch=2",
         "cn=0,1,2,3",
+        "da=true",
         "et=0,3,5",
+        "vv=2",
+        ft_kv.as_str(),
+        "am=MacBookPro18,1",
         "md=0,1,2",
+        "rhd=5.6.0.0",
+        "pw=false",
         "sr=44100",
         "ss=16",
+        "sv=false",
         "tp=UDP",
-        "vn=65537",
-        "vs=220.68",
-        "am=MacBookPro18,1",
+        "txtvers=1",
         "sf=0x4",
-        "vv=2",
+        "vs=220.68",
+        "vn=65537",
+        pk_kv.as_str(),
     ];
 
     let include_enum = ttl > 0;

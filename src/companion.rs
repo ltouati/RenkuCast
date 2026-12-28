@@ -13,9 +13,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::airplay_client::AirPlayClient;
 use crate::mdns::{
-    MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement,
-    encode_raop_announcement, query_matches_airplay,
+    MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement_with_pk,
+    encode_raop_announcement_with_pk, query_matches_airplay,
 };
 use crate::receiver::is_lan_ipv4;
 use crate::receiver::ReceiverMode;
@@ -105,10 +106,14 @@ impl CompanionReceiver {
 
         // Give uxplay a brief window to bind; if it exited immediately, fail cleanly
         // so Cast falls back to its built-in pure-Rust receiver.
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(350));
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("companion receiver exited immediately ({status})"));
         }
+
+        // Probe uxplay's live GET /info binary plist so our mDNS TXT `pk` matches
+        // uxplay's Ed25519 public key byte-for-byte (required by iOS Screen Mirroring).
+        let live_pk_hex = probe_companion_pk_hex(COMPANION_PORT);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -148,14 +153,24 @@ impl CompanionReceiver {
                 let Some(cur_ip) = detect_lan_ipv4() else {
                     return;
                 };
-                if let Ok(pkt) =
-                    encode_airplay_announcement(&name_owned, &hostname, cur_ip, COMPANION_PORT, ttl)
-                {
+                if let Ok(pkt) = encode_airplay_announcement_with_pk(
+                    &name_owned,
+                    &hostname,
+                    cur_ip,
+                    COMPANION_PORT,
+                    ttl,
+                    live_pk_hex.as_deref(),
+                ) {
                     let _ = sock.send_to(&pkt, target);
                 }
-                if let Ok(pkt) =
-                    encode_raop_announcement(&name_owned, &hostname, cur_ip, COMPANION_PORT, ttl)
-                {
+                if let Ok(pkt) = encode_raop_announcement_with_pk(
+                    &name_owned,
+                    &hostname,
+                    cur_ip,
+                    COMPANION_PORT,
+                    ttl,
+                    live_pk_hex.as_deref(),
+                ) {
                     let _ = sock.send_to(&pkt, target);
                 }
             };
@@ -220,6 +235,26 @@ impl Drop for CompanionReceiver {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn probe_companion_pk_hex(port: u16) -> Option<String> {
+    for _ in 0..5 {
+        if let Ok(resp) = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port)
+            && resp.status_code == 200
+            && let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&resp.body)
+            && let Some(plist::Value::Data(pk_bytes)) = dict.get("pk")
+            && pk_bytes.len() == 32
+        {
+            let mut hex = String::with_capacity(64);
+            for b in pk_bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            return Some(hex);
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    None
 }
 
 #[cfg(test)]
