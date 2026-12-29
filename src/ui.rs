@@ -17,8 +17,8 @@ use renku_cast::companion::{BoundedLog, CompanionReceiver, find_companion_binary
 use renku_cast::i18n::Catalog;
 use renku_cast::mdns::{CastProtocol, DiscoveredDevice, discover_lan_devices};
 use renku_cast::receiver::{
-    ActiveSession, ConsentRequest, ReceiverMode, ReceiverState, compute_mirror_window_size,
-    is_lan_ipv4,
+    ActiveSession, ConsentPayload, ConsentRequest, ReceiverMode, ReceiverState,
+    compute_mirror_window_size, is_lan_ipv4,
 };
 use renku_cast::receiver_server::{ReceiverEvent, ReceiverServer};
 use renku_cast::stream_server::{ScreenStreamServer, encode_screen_jpeg};
@@ -100,6 +100,7 @@ pub struct CastView {
     focus_handle: FocusHandle,
     theme: HaikuTheme,
     catalog: Catalog,
+    demo_mode: bool,
     active_tab: CastTab,
     scanning: bool,
     connecting_ip: Option<Ipv4Addr>,
@@ -110,6 +111,7 @@ pub struct CastView {
     sender_session: Option<ActiveSession>,
     session_cmd_tx: Option<mpsc::Sender<SenderCmd>>,
     session_worker: Option<thread::JoinHandle<()>>,
+    _session_watch_task: Option<gpui::Task<()>>,
     pin_prompt_device: Option<DiscoveredDevice>,
     pin_input: String,
     pin_error: Option<String>,
@@ -133,6 +135,7 @@ impl CastView {
         theme: HaikuTheme,
         catalog: Catalog,
         initial_tab: CastTab,
+        initial_receiver_mode: ReceiverMode,
         demo_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -167,6 +170,7 @@ impl CastView {
                 sender_name: "MacBook Pro".into(),
                 sender_ip: Ipv4Addr::new(192, 168, 86, 19),
                 protocol: CastProtocol::AirPlay,
+                payload: ConsentPayload::None,
             });
         }
 
@@ -183,6 +187,7 @@ impl CastView {
             focus_handle,
             theme,
             catalog,
+            demo_mode,
             active_tab: initial_tab,
             scanning: false,
             connecting_ip: None,
@@ -193,6 +198,7 @@ impl CastView {
             sender_session: None,
             session_cmd_tx: None,
             session_worker: None,
+            _session_watch_task: None,
             pin_prompt_device: None,
             pin_input: String::new(),
             pin_error: None,
@@ -212,6 +218,9 @@ impl CastView {
         };
         if !demo_mode {
             view.rescan(cx);
+            if initial_receiver_mode != ReceiverMode::Off {
+                view.set_receiver_mode(initial_receiver_mode, cx);
+            }
         }
         view
     }
@@ -222,6 +231,43 @@ impl CastView {
 
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
         self.banner = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn apply_scan_results(&mut self, mut found: Vec<DiscoveredDevice>) {
+        if self.demo_mode && found.is_empty() {
+            return;
+        }
+        if let Some(active) = &self.sender_session
+            && !found.iter().any(|d| d.ip == active.peer_ip)
+        {
+            if let Some(existing) = self.devices.iter().find(|d| d.ip == active.peer_ip).cloned() {
+                found.insert(0, existing);
+            } else {
+                found.insert(
+                    0,
+                    DiscoveredDevice {
+                        name: active.peer_name.clone(),
+                        host: format!("{}.local", active.peer_ip),
+                        ip: active.peer_ip,
+                        port: if active.protocol == CastProtocol::GoogleCast {
+                            8009
+                        } else {
+                            7000
+                        },
+                        protocol: active.protocol,
+                        model: active.protocol.label().into(),
+                    },
+                );
+            }
+        }
+        self.devices = found;
+        self.device_scroll
+            .update_bounds(self.devices.len(), VISIBLE_DEVICE_ROWS);
+        if self.devices.is_empty() {
+            self.selected_device = None;
+        } else if self.selected_device.is_none_or(|i| i >= self.devices.len()) {
+            self.selected_device = Some(0);
+        }
     }
 
     fn rescan(&mut self, cx: &mut Context<Self>) {
@@ -236,14 +282,7 @@ impl CastView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.scanning = false;
-                if !found.is_empty() {
-                    view.devices = found;
-                    view.device_scroll
-                        .update_bounds(view.devices.len(), VISIBLE_DEVICE_ROWS);
-                    if view.selected_device.is_none_or(|i| i >= view.devices.len()) {
-                        view.selected_device = Some(0);
-                    }
-                }
+                view.apply_scan_results(found);
                 cx.notify();
             });
         })
@@ -433,18 +472,20 @@ impl CastView {
                         view.pin_input.clear();
                         view.pin_error = None;
                         view.pending_hap = None;
-                        view.session_cmd_tx = Some(cmd_tx);
-                        view.session_worker = Some(worker);
-                        view.sender_session = Some(ActiveSession {
-                            peer_name: dev.name.clone(),
-                            peer_ip: dev.ip,
-                            protocol: dev.protocol,
-                            media_title: detail,
-                            volume_pct: 80,
-                            paused: false,
-                            is_receiving: false,
-                        });
-                        view.banner = None;
+                        view.install_sender_session(
+                            cmd_tx,
+                            worker,
+                            ActiveSession {
+                                peer_name: dev.name.clone(),
+                                peer_ip: dev.ip,
+                                protocol: dev.protocol,
+                                media_title: detail,
+                                volume_pct: 80,
+                                paused: false,
+                                is_receiving: false,
+                            },
+                            cx,
+                        );
                     }
                     ConnectOutcome::NeedPin { pending, error } => {
                         view.pin_prompt_device = Some(dev.clone());
@@ -475,9 +516,61 @@ impl CastView {
         .detach();
     }
 
+    fn install_sender_session(
+        &mut self,
+        cmd_tx: mpsc::Sender<SenderCmd>,
+        worker: thread::JoinHandle<()>,
+        session: ActiveSession,
+        cx: &mut Context<Self>,
+    ) {
+        let gen_id = self.connect_gen;
+        self.session_cmd_tx = Some(cmd_tx);
+        self.session_worker = Some(worker);
+        self.sender_session = Some(session);
+        self.banner = None;
+        self._session_watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep_watching = this
+                    .update(cx, |view, cx| {
+                        if view.connect_gen != gen_id {
+                            return false;
+                        }
+                        if view
+                            .session_worker
+                            .as_ref()
+                            .is_some_and(|w| w.is_finished())
+                        {
+                            view.handle_worker_disconnected(cx);
+                            return false;
+                        }
+                        view.session_worker.is_some()
+                    })
+                    .unwrap_or(false);
+                if !keep_watching {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn handle_worker_disconnected(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.session_worker.take() {
+            let _ = h.join();
+        }
+        self.session_cmd_tx = None;
+        self.sender_session = None;
+        self._session_watch_task = None;
+        self.set_banner(self.tr("Casting ended"), false);
+        cx.notify();
+    }
+
     fn disconnect_active_session_async(&mut self, cx: &mut Context<Self>) {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.connecting_ip = None;
+        self._session_watch_task = None;
         let tx = self.session_cmd_tx.take();
         let worker = self.session_worker.take();
         self.sender_session = None;
@@ -498,6 +591,7 @@ impl CastView {
     fn disconnect_active_session_sync(&mut self) {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.connecting_ip = None;
+        self._session_watch_task = None;
         if let Some(tx) = self.session_cmd_tx.take() {
             let _ = tx.send(SenderCmd::Stop);
         }
@@ -596,6 +690,176 @@ impl CastView {
         .detach();
     }
 
+    fn decode_and_present_photo(
+        &mut self,
+        peer_ip: Ipv4Addr,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.decoding_frame {
+            return;
+        }
+        self.decoding_frame = true;
+        let gen_id = self.mirror_gen;
+        self.last_received_jpeg = Some(bytes.clone());
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { decode_to_render_image(&bytes) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.decoding_frame = false;
+                if v.mirror_gen != gen_id || v.receiver.mode == ReceiverMode::Off {
+                    return;
+                }
+                if let Some(frame) = decoded {
+                    let title = format!("AirPlay — {peer_ip}");
+                    v.present_received_frame(frame, &title, false, cx);
+                    v.receiver.active_session = Some(ActiveSession {
+                        peer_name: format!("{peer_ip}"),
+                        peer_ip,
+                        protocol: CastProtocol::AirPlay,
+                        media_title: "AirPlay".into(),
+                        volume_pct: 80,
+                        paused: false,
+                        is_receiving: true,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn activate_play_session(&mut self, peer_ip: Ipv4Addr, url: &str) {
+        let safe_title = sanitize_ui_text(url, 128);
+        self.receiver.active_session = Some(ActiveSession {
+            peer_name: format!("{peer_ip}"),
+            peer_ip,
+            protocol: CastProtocol::AirPlay,
+            media_title: if safe_title.is_empty() {
+                "AirPlay".into()
+            } else {
+                safe_title
+            },
+            volume_pct: 80,
+            paused: false,
+            is_receiving: true,
+        });
+    }
+
+    fn accept_pending_consent(&mut self, cx: &mut Context<Self>) {
+        let Some(req) = self.receiver.accept_pending() else {
+            return;
+        };
+        match req.payload {
+            ConsentPayload::Photo(bytes) => {
+                self.decode_and_present_photo(req.sender_ip, bytes, cx);
+            }
+            ConsentPayload::PlayUrl(url) => {
+                self.activate_play_session(req.sender_ip, &url);
+            }
+            ConsentPayload::None => {}
+        }
+        cx.notify();
+    }
+
+    fn decline_pending_consent(&mut self, cx: &mut Context<Self>) {
+        let Some(peer_ip) = self.receiver.decline_pending() else {
+            return;
+        };
+        if let Some(srv) = &self.receiver_server {
+            srv.disconnect_peer(peer_ip);
+        }
+        if self
+            .receiver
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.peer_ip == peer_ip)
+        {
+            self.receiver.active_session = None;
+            self.close_mirror_window(cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_receiver_events(
+        &mut self,
+        events: Vec<ReceiverEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = !events.is_empty();
+        let mut latest_photo: Option<(Ipv4Addr, Vec<u8>)> = None;
+        for ev in events {
+            match ev {
+                ReceiverEvent::Listening { .. } => {}
+                ReceiverEvent::PinPrompt { .. } => {
+                    self.set_banner(
+                        self.tr("Pairing requested — enter PIN shown above"),
+                        false,
+                    );
+                }
+                ReceiverEvent::PhotoReceived {
+                    peer_ip,
+                    image_bytes,
+                } => {
+                    if self.receiver.mode == ReceiverMode::AskFirst
+                        && self
+                            .receiver
+                            .active_session
+                            .as_ref()
+                            .is_none_or(|s| s.peer_ip != peer_ip)
+                    {
+                        self.receiver.pending_consent = Some(ConsentRequest {
+                            sender_name: format!("{peer_ip}"),
+                            sender_ip: peer_ip,
+                            protocol: CastProtocol::AirPlay,
+                            payload: ConsentPayload::bounded_photo(image_bytes),
+                        });
+                    } else {
+                        latest_photo = Some((peer_ip, image_bytes));
+                    }
+                }
+                ReceiverEvent::PlayRequested { peer_ip, url } => {
+                    if self.receiver.mode == ReceiverMode::AskFirst
+                        && self
+                            .receiver
+                            .active_session
+                            .as_ref()
+                            .is_none_or(|s| s.peer_ip != peer_ip)
+                    {
+                        self.receiver.pending_consent = Some(ConsentRequest {
+                            sender_name: format!("{peer_ip}"),
+                            sender_ip: peer_ip,
+                            protocol: CastProtocol::AirPlay,
+                            payload: ConsentPayload::bounded_url(url),
+                        });
+                    } else {
+                        self.activate_play_session(peer_ip, &url);
+                    }
+                }
+                ReceiverEvent::Stopped { .. } => {
+                    latest_photo = None;
+                    self.receiver.active_session = None;
+                    self.close_mirror_window(cx);
+                }
+                ReceiverEvent::FairPlayUnsupported { .. } => {
+                    self.set_banner(
+                        self.tr("iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead."),
+                        true,
+                    );
+                }
+                ReceiverEvent::Rejected { reason, .. } => {
+                    self.set_banner(reason, true);
+                }
+            }
+        }
+        if let Some((peer_ip, bytes)) = latest_photo {
+            self.decode_and_present_photo(peer_ip, bytes, cx);
+        }
+        changed
+    }
+
     fn start_builtin_receiver_server(
         &mut self,
         next: ReceiverMode,
@@ -637,117 +901,7 @@ impl CastView {
                                     };
                                     std::iter::from_fn(|| srv.try_recv_event()).collect()
                                 };
-                                let changed = !events.is_empty();
-                                let mut latest_photo: Option<(Ipv4Addr, Vec<u8>)> = None;
-                                for ev in events {
-                                    match ev {
-                                        ReceiverEvent::Listening { .. } => {}
-                                        ReceiverEvent::PinPrompt { .. } => {
-                                            view.set_banner(
-                                                view.tr("Pairing requested — enter PIN shown above"),
-                                                false,
-                                            );
-                                        }
-                                        ReceiverEvent::PhotoReceived {
-                                            peer_ip,
-                                            image_bytes,
-                                        } => {
-                                            if view.receiver.mode == ReceiverMode::AskFirst
-                                                && view
-                                                    .receiver
-                                                    .active_session
-                                                    .as_ref()
-                                                    .is_none_or(|s| s.peer_ip != peer_ip)
-                                            {
-                                                view.receiver.pending_consent =
-                                                    Some(ConsentRequest {
-                                                        sender_name: format!("{peer_ip}"),
-                                                        sender_ip: peer_ip,
-                                                        protocol: CastProtocol::AirPlay,
-                                                    });
-                                            } else {
-                                                latest_photo = Some((peer_ip, image_bytes));
-                                            }
-                                        }
-                                        ReceiverEvent::PlayRequested { peer_ip, url } => {
-                                            if view.receiver.mode == ReceiverMode::AskFirst {
-                                                view.receiver.pending_consent =
-                                                    Some(ConsentRequest {
-                                                        sender_name: format!("{peer_ip}"),
-                                                        sender_ip: peer_ip,
-                                                        protocol: CastProtocol::AirPlay,
-                                                    });
-                                            } else {
-                                                let safe_title = sanitize_ui_text(&url, 128);
-                                                view.receiver.active_session =
-                                                    Some(ActiveSession {
-                                                        peer_name: format!("{peer_ip}"),
-                                                        peer_ip,
-                                                        protocol: CastProtocol::AirPlay,
-                                                        media_title: if safe_title.is_empty() {
-                                                            "AirPlay".into()
-                                                        } else {
-                                                            safe_title
-                                                        },
-                                                        volume_pct: 80,
-                                                        paused: false,
-                                                        is_receiving: true,
-                                                    });
-                                            }
-                                        }
-                                        ReceiverEvent::Stopped { .. } => {
-                                            latest_photo = None;
-                                            view.receiver.active_session = None;
-                                            view.close_mirror_window(cx);
-                                        }
-                                        ReceiverEvent::FairPlayUnsupported { .. } => {
-                                            view.set_banner(
-                                                view.tr("iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead."),
-                                                true,
-                                            );
-                                        }
-                                        ReceiverEvent::Rejected { reason, .. } => {
-                                            view.set_banner(reason, true);
-                                        }
-                                    }
-                                }
-                                if !view.decoding_frame
-                                    && let Some((peer_ip, bytes)) = latest_photo
-                                {
-                                    view.decoding_frame = true;
-                                    let gen_id = view.mirror_gen;
-                                    view.last_received_jpeg = Some(bytes.clone());
-                                    cx.spawn(async move |this, cx| {
-                                        let decoded = cx
-                                            .background_executor()
-                                            .spawn(async move { decode_to_render_image(&bytes) })
-                                            .await;
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.decoding_frame = false;
-                                            if v.mirror_gen != gen_id
-                                                || v.receiver.mode == ReceiverMode::Off
-                                            {
-                                                return;
-                                            }
-                                            if let Some(frame) = decoded {
-                                                let title = format!("AirPlay — {peer_ip}");
-                                                v.present_received_frame(frame, &title, false, cx);
-                                                v.receiver.active_session = Some(ActiveSession {
-                                                    peer_name: format!("{peer_ip}"),
-                                                    peer_ip,
-                                                    protocol: CastProtocol::AirPlay,
-                                                    media_title: "AirPlay".into(),
-                                                    volume_pct: 80,
-                                                    paused: false,
-                                                    is_receiving: true,
-                                                });
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                }
-                                if changed {
+                                if view.handle_receiver_events(events, cx) {
                                     cx.notify();
                                 }
                                 true
@@ -915,7 +1069,7 @@ impl CastView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        if self.pin_prompt_device.is_some() && self.active_tab == CastTab::Sender {
+        if self.pin_prompt_device.is_some() {
             if key == "escape" {
                 self.cancel_pin_prompt();
                 cx.notify();
@@ -966,8 +1120,7 @@ impl CastView {
                     self.set_banner(self.tr("Stopped casting"), false);
                     cx.notify();
                 } else if self.receiver.pending_consent.is_some() {
-                    self.receiver.decline_pending();
-                    cx.notify();
+                    self.decline_pending_consent(cx);
                 }
             }
             "up" if self.active_tab == CastTab::Sender && !self.devices.is_empty() => {
@@ -1116,16 +1269,6 @@ impl Render for CastView {
             if ts.elapsed() > ttl {
                 self.banner = None;
             }
-        }
-        if let Some(ref w) = self.session_worker
-            && w.is_finished()
-        {
-            if let Some(h) = self.session_worker.take() {
-                let _ = h.join();
-            }
-            self.session_cmd_tx = None;
-            self.sender_session = None;
-            self.set_banner(self.tr("Casting ended"), false);
         }
         let pal = self.palette();
 
@@ -1862,8 +2005,7 @@ impl CastView {
                                     .cursor_pointer()
                                     .text_xs()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.receiver.decline_pending();
-                                        cx.notify();
+                                        this.decline_pending_consent(cx);
                                     }))
                                     .child(self.tr("Decline")),
                             )
@@ -1878,8 +2020,7 @@ impl CastView {
                                     .cursor_pointer()
                                     .text_xs()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.receiver.accept_pending();
-                                        cx.notify();
+                                        this.accept_pending_consent(cx);
                                     }))
                                     .child(self.tr("Accept")),
                             ),
@@ -2237,7 +2378,102 @@ fn open_real_cast_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_pin_digit, format_backoff_hint_with, redact_stream_url, sanitize_ui_text};
+    use super::*;
+    use gpui::{
+        AppContext, Application, Bounds, Keystroke, Modifiers, MouseDownEvent, MouseUpEvent,
+        PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WindowBounds,
+        WindowOptions, size,
+    };
+    use gpui_renku::RenkuPlatform;
+    use renku_cast::airplay_client::AirPlayClient;
+    use std::cell::Cell;
+    use std::net::TcpListener;
+    use std::rc::Rc;
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn scroll_wheel(x: f32, y: f32, delta_y_px: f32) -> PlatformInput {
+        PlatformInput::Scroll(ScrollEvent {
+            position: Point::new(px(x), px(y)),
+            delta: ScrollDelta::Pixels(Point::new(px(0.0), px(delta_y_px))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        })
+    }
+
+    fn key_down(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: if key.len() == 1 {
+                    Some(key.to_string())
+                } else {
+                    None
+                },
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn make_test_jpeg() -> Vec<u8> {
+        let w = 64u16;
+        let h = 48u16;
+        let mut rgb = vec![0u8; usize::from(w) * usize::from(h) * 3];
+        for y in 0..usize::from(h) {
+            for x in 0..usize::from(w) {
+                let idx = (y * usize::from(w) + x) * 3;
+                rgb[idx] = (x * 4) as u8;
+                rgb[idx + 1] = (y * 5) as u8;
+                rgb[idx + 2] = 0x90;
+            }
+        }
+        let mut out = Vec::new();
+        let encoder = jpeg_encoder::Encoder::new(&mut out, 75);
+        encoder
+            .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+            .expect("encode test JPEG");
+        out
+    }
+
+    fn unused_loopback_port() -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral port");
+        listener.local_addr().unwrap().port()
+    }
+
+    fn make_device(idx: u8, protocol: CastProtocol) -> DiscoveredDevice {
+        DiscoveredDevice {
+            name: format!("Test Device {idx}"),
+            host: format!("test-device-{idx}.local"),
+            ip: Ipv4Addr::new(192, 168, 86, 10 + idx),
+            port: if protocol == CastProtocol::GoogleCast {
+                8009
+            } else {
+                7000
+            },
+            protocol,
+            model: protocol.label().into(),
+        }
+    }
 
     #[test]
     fn extracts_ascii_digits_from_key_char_key_and_numpad() {
@@ -2282,5 +2518,970 @@ mod tests {
             sanitize_ui_text("Video\u{202E}gpj.exe\x07\n", 64),
             "Videogpj.exe"
         );
+    }
+
+    #[test]
+    fn headless_tabs_keyboard_scroll_and_rescan_clears_offline_preserving_active() {
+        let platform = RenkuPlatform::new_headless_software(5_000);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(460.0), px(440.0)), cx);
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        CastView::new(
+                            theme,
+                            catalog,
+                            CastTab::Sender,
+                            ReceiverMode::Off,
+                            false,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    dispatch(cx, mouse_down(MouseButton::Left, x, y));
+                    dispatch(cx, mouse_up(MouseButton::Left, x, y));
+                    draw(cx);
+                };
+
+                // Wait for initial live scan to settle
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    if !handle.update(cx, |v, _, _| v.scanning).unwrap() {
+                        break;
+                    }
+                }
+                draw(cx);
+
+                // 1. Send <-> Receive tab switching via real clicks
+                click(cx, 105.0, 24.0);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.active_tab).unwrap(),
+                    CastTab::Receiver,
+                    "clicking Receive tab must switch to Receiver"
+                );
+                click(cx, 42.0, 24.0);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.active_tab).unwrap(),
+                    CastTab::Sender,
+                    "clicking Send tab must switch back to Sender"
+                );
+
+                // 2. Populate 6 devices (>4 visible rows) -> keyboard Up/Down + wheel scroll
+                let six_devices: Vec<DiscoveredDevice> = (1..=6)
+                    .map(|i| {
+                        make_device(
+                            i,
+                            if i % 2 == 0 {
+                                CastProtocol::GoogleCast
+                            } else {
+                                CastProtocol::AirPlay
+                            },
+                        )
+                    })
+                    .collect();
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.devices = six_devices;
+                    view.selected_device = Some(0);
+                    view.device_scroll
+                        .update_bounds(view.devices.len(), VISIBLE_DEVICE_ROWS);
+                    cx.notify();
+                });
+                draw(cx);
+
+                assert!(
+                    handle
+                        .update(cx, |v, _, _| v.device_scroll.is_scrollable())
+                        .unwrap()
+                );
+
+                // Down 5 times reaches index 5 and scrolls viewport down
+                for _ in 0..5 {
+                    dispatch(cx, key_down("down"));
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.selected_device, Some(5));
+                    assert!(
+                        view.device_scroll.offset >= 2,
+                        "selecting row 5 must advance scroll offset"
+                    );
+                });
+                // Up wraps or steps back cleanly
+                dispatch(cx, key_down("up"));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.selected_device).unwrap(),
+                    Some(4)
+                );
+
+                // Mouse wheel scroll up & down on device list
+                draw(cx);
+                let before_wheel = handle.update(cx, |v, _, _| v.device_scroll.offset).unwrap();
+                dispatch(cx, scroll_wheel(200.0, 180.0, 72.0));
+                let after_wheel_up = handle.update(cx, |v, _, _| v.device_scroll.offset).unwrap();
+                assert!(
+                    after_wheel_up < before_wheel,
+                    "scrolling wheel up must decrease device_scroll offset"
+                );
+                dispatch(cx, scroll_wheel(200.0, 180.0, -72.0));
+                let after_wheel_down = handle.update(cx, |v, _, _| v.device_scroll.offset).unwrap();
+                assert!(
+                    after_wheel_down > after_wheel_up,
+                    "scrolling wheel down must increase device_scroll offset"
+                );
+
+                // 3. Refresh clears stale offline devices when live scan returns 0 matches (Bug 3)
+                click(cx, 415.0, 24.0);
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    if !handle.update(cx, |v, _, _| v.scanning).unwrap() {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        !view.devices.iter().any(|d| d.name.starts_with("Test Device ")),
+                        "live Refresh must clear stale offline devices when rescan does not find them"
+                    );
+                });
+
+                // 4. Refresh preserves ONLY an actively streaming device when rescan returns 0 devices
+                let active_dev = make_device(2, CastProtocol::GoogleCast);
+                let offline_dev = make_device(3, CastProtocol::AirPlay);
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.devices = vec![offline_dev, active_dev.clone()];
+                    view.selected_device = Some(1);
+                    view.device_scroll
+                        .update_bounds(view.devices.len(), VISIBLE_DEVICE_ROWS);
+                    view.sender_session = Some(ActiveSession {
+                        peer_name: active_dev.name.clone(),
+                        peer_ip: active_dev.ip,
+                        protocol: active_dev.protocol,
+                        media_title: "Google Cast".into(),
+                        volume_pct: 80,
+                        paused: false,
+                        is_receiving: false,
+                    });
+                    view.apply_scan_results(Vec::new());
+                    assert_eq!(view.devices.len(), 1);
+                    assert_eq!(view.devices[0].ip, active_dev.ip);
+                    assert_eq!(view.selected_device, Some(0));
+
+                    // Once stopped, 0-device scan clears everything cleanly
+                    view.sender_session = None;
+                    view.apply_scan_results(Vec::new());
+                    assert!(view.devices.is_empty());
+                    assert_eq!(view.selected_device, None);
+                    cx.notify();
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless tabs/scroll/rescan test did not complete");
+    }
+
+    #[test]
+    fn headless_airplay_pin_dialog_auto_submit_backspace_cancel_backoff_and_cross_tab() {
+        let platform = RenkuPlatform::new_headless_software(5_000);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(460.0), px(440.0)), cx);
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        CastView::new(
+                            theme,
+                            catalog,
+                            CastTab::Sender,
+                            ReceiverMode::Off,
+                            true,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                draw(cx);
+
+                // Use a closed loopback port so 4-digit auto-submit connects cleanly without LAN timeout
+                let dev = DiscoveredDevice {
+                    name: "Mock PIN Apple TV".into(),
+                    host: "mock-pin._airplay._tcp.local".into(),
+                    ip: Ipv4Addr::LOCALHOST,
+                    port: unused_loopback_port(),
+                    protocol: CastProtocol::AirPlay,
+                    model: "AirPlay".into(),
+                };
+
+                // 1. Open PIN modal with wrong-PIN error, verify Backspace & digits while on Receive tab (Bug 1)
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.pin_prompt_device = Some(dev.clone());
+                    view.pin_input.clear();
+                    view.pin_error = Some(view.tr("Incorrect PIN — please try again."));
+                    view.active_tab = CastTab::Receiver;
+                    cx.notify();
+                });
+                draw(cx);
+
+                dispatch(cx, key_down("4"));
+                dispatch(cx, key_down("2"));
+                dispatch(cx, key_down("backspace"));
+                dispatch(cx, key_down("7"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.pin_input, "47",
+                        "PIN digits and Backspace must route to modal even on Receive tab"
+                    );
+                    assert!(view.pin_error.is_none());
+                });
+
+                // 2. Typing 3rd and 4th digit auto-submits even while active_tab == Receiver
+                dispatch(cx, key_down("8"));
+                dispatch(cx, key_down("9"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.pin_input, "4789");
+                    assert_eq!(
+                        view.connecting_ip,
+                        Some(dev.ip),
+                        "4th digit must auto-submit pairing"
+                    );
+                });
+
+                // 3. Escape cancels an in-flight PIN pairing even on Receive tab
+                dispatch(cx, key_down("escape"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.pin_prompt_device.is_none());
+                    assert!(view.pin_input.is_empty());
+                    assert!(view.connecting_ip.is_none());
+                });
+
+                // 4. Verify HAP backoff error formatting & Cancel button dismissal in the PIN dialog
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.active_tab = CastTab::Sender;
+                    view.pin_prompt_device = Some(dev.clone());
+                    view.pin_error = Some(
+                        view.format_backoff_localized(
+                            "AirPlay M2 returned HAP error [03] (retry after 90s)",
+                        ),
+                    );
+                    cx.notify();
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.pin_error.as_deref(),
+                        Some("Device is busy — wait ~2 min and try again.")
+                    );
+                });
+                // Click the Cancel button in the modal footer (index 0)
+                dispatch(cx, mouse_down(MouseButton::Left, 274.0, 306.0));
+                dispatch(cx, mouse_up(MouseButton::Left, 274.0, 306.0));
+                draw(cx);
+                assert!(
+                    handle
+                        .update(cx, |v, _, _| v.pin_prompt_device.is_none())
+                        .unwrap(),
+                    "clicking Cancel button in PIN modal must dismiss dialog"
+                );
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless PIN dialog test did not complete");
+    }
+
+    #[test]
+    fn headless_receiver_modes_pin_rotation_and_ask_first_accept_decline_payload() {
+        let platform = RenkuPlatform::new_headless_software(5_000);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(460.0), px(440.0)), cx);
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        CastView::new(
+                            theme,
+                            catalog,
+                            CastTab::Receiver,
+                            ReceiverMode::Off,
+                            false,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    dispatch(cx, mouse_down(MouseButton::Left, x, y));
+                    dispatch(cx, mouse_up(MouseButton::Left, x, y));
+                    draw(cx);
+                };
+
+                draw(cx);
+
+                // 1. Mode switches: Off -> Ask First -> Anyone on Wi-Fi -> Off
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.receiver.mode).unwrap(),
+                    ReceiverMode::Off
+                );
+                // Click Ask First
+                click(cx, 230.0, 138.0);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.receiver.mode, ReceiverMode::AskFirst);
+                    assert!(v.receiver_server.is_some());
+                });
+
+                // 2. New PIN rotation button (#btn-rotate-pin) updates pin_code
+                let old_pin = handle.update(cx, |v, _, _| v.receiver.pin_code.clone()).unwrap();
+                let mut rotated = false;
+                for _ in 0..5 {
+                    click(cx, 395.0, 214.0);
+                    let cur_pin = handle.update(cx, |v, _, _| v.receiver.pin_code.clone()).unwrap();
+                    assert_eq!(cur_pin.len(), 4);
+                    if cur_pin != old_pin {
+                        rotated = true;
+                        break;
+                    }
+                }
+                assert!(rotated, "clicking New PIN must rotate receiver.pin_code");
+
+                // Click Anyone on Wi-Fi
+                click(cx, 365.0, 138.0);
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.receiver.mode).unwrap(),
+                    ReceiverMode::CurrentNetwork
+                );
+                // Click Off -> tears down receiver server
+                click(cx, 95.0, 138.0);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.receiver.mode, ReceiverMode::Off);
+                    assert!(v.receiver_server.is_none());
+                });
+
+                // 3. AskFirst incoming PhotoReceived -> Accept delivers & displays buffered JPEG in MirrorView (Bug 2)
+                click(cx, 230.0, 138.0);
+                // Let SetPin settle on server thread
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let (srv_port, srv_pin) = handle
+                    .update(cx, |v, _, _| {
+                        (
+                            v.receiver_server.as_ref().expect("server running").port,
+                            v.receiver.pin_code.clone(),
+                        )
+                    })
+                    .unwrap();
+                let jpg = make_test_jpeg();
+                let jpg_send = jpg.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let pending = AirPlayClient::begin_hap_pin_pairing(
+                            Ipv4Addr::LOCALHOST,
+                            srv_port,
+                        )
+                        .expect("begin HAP PIN pairing");
+                        let mut cli = pending.finish_with_pin(&srv_pin).expect("finish PIN pairing");
+                        let resp = cli.send_photo(&jpg_send).expect("send encrypted photo");
+                        assert_eq!(resp.status_code, 200);
+                    })
+                    .await;
+
+                for _ in 0..30 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    if handle
+                        .update(cx, |v, _, _| v.receiver.pending_consent.is_some())
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    let req = view
+                        .receiver
+                        .pending_consent
+                        .as_ref()
+                        .expect("pending_consent must be populated");
+                    assert_eq!(
+                        req.payload,
+                        ConsentPayload::Photo(jpg.clone()),
+                        "PhotoReceived must buffer image bytes inside pending_consent"
+                    );
+                });
+
+                // Click Accept (#btn-accept)
+                click(cx, 398.0, 298.0);
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    let ready = handle
+                        .update(cx, |v, _, _| {
+                            v.last_received_jpeg.is_some() && v.mirror_window.is_some()
+                        })
+                        .unwrap();
+                    if ready {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.receiver.pending_consent.is_none());
+                    assert!(view.receiver.active_session.is_some());
+                    assert_eq!(view.last_received_jpeg.as_deref(), Some(jpg.as_slice()));
+                    assert!(
+                        view.mirror_window.is_some(),
+                        "Accept must decode buffered photo and open MirrorView"
+                    );
+                });
+
+                // 4. AskFirst PlayRequested -> Accept handles buffered URL
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.receiver.active_session = None;
+                    view.close_mirror_window(cx);
+                    view.handle_receiver_events(
+                        vec![ReceiverEvent::PlayRequested {
+                            peer_ip: Ipv4Addr::new(192, 168, 86, 77),
+                            url: "http://192.168.86.77/demo.mp4".into(),
+                        }],
+                        cx,
+                    );
+                    cx.notify();
+                });
+                draw(cx);
+                click(cx, 398.0, 298.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    let sess = view
+                        .receiver
+                        .active_session
+                        .as_ref()
+                        .expect("Accept PlayRequested must activate session");
+                    assert_eq!(sess.media_title, "http://192.168.86.77/demo.mp4");
+                });
+
+                // 5. AskFirst Decline & Escape drop buffered payload AND disconnect live peer on ReceiverServer
+                for use_escape in [false, true] {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        view.receiver.active_session = None;
+                        view.close_mirror_window(cx);
+                        cx.notify();
+                    });
+                    let (p, pin) = handle
+                        .update(cx, |v, _, _| {
+                            (
+                                v.receiver_server.as_ref().unwrap().port,
+                                v.receiver.pin_code.clone(),
+                            )
+                        })
+                        .unwrap();
+                    let jpg_dec = jpg.clone();
+                    let client_bg = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let pending =
+                                AirPlayClient::begin_hap_pin_pairing(Ipv4Addr::LOCALHOST, p)
+                                    .expect("pair for decline");
+                            let mut cli = pending.finish_with_pin(&pin).expect("finish pin");
+                            assert_eq!(cli.send_photo(&jpg_dec).unwrap().status_code, 200);
+                            cli
+                        })
+                        .await;
+
+                    for _ in 0..30 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                        if handle
+                            .update(cx, |v, _, _| v.receiver.pending_consent.is_some())
+                            .unwrap()
+                        {
+                            break;
+                        }
+                    }
+                    draw(cx);
+
+                    if use_escape {
+                        dispatch(cx, key_down("escape"));
+                    } else {
+                        click(cx, 324.0, 298.0);
+                    }
+
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.receiver.pending_consent.is_none());
+                        assert!(view.receiver.active_session.is_none());
+                        assert!(view.last_received_jpeg.is_none());
+                        assert!(view.mirror_window.is_none());
+                    });
+
+                    // Verify ReceiverServer actually dropped the declined peer's live HAP socket
+                    let peer_dropped = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut cli = client_bg;
+                            for _ in 0..20 {
+                                thread::sleep(Duration::from_millis(35));
+                                if cli.send_options().is_err() {
+                                    return true;
+                                }
+                            }
+                            false
+                        })
+                        .await;
+                    assert!(
+                        peer_dropped,
+                        "Decline/Escape must notify ReceiverServer to disconnect peer (use_escape={use_escape})"
+                    );
+                }
+
+                // Clean shutdown
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.set_receiver_mode(ReceiverMode::Off, cx);
+                });
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless receiver modes/consent test did not complete");
+    }
+
+    #[test]
+    fn headless_active_sender_volume_stop_escape_and_idle_worker_disconnect() {
+        let platform = RenkuPlatform::new_headless_software(5_000);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(460.0), px(440.0)), cx);
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        CastView::new(
+                            theme,
+                            catalog,
+                            CastTab::Sender,
+                            ReceiverMode::Off,
+                            true,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    dispatch(cx, mouse_down(MouseButton::Left, x, y));
+                    dispatch(cx, mouse_up(MouseButton::Left, x, y));
+                    draw(cx);
+                };
+
+                // Put a Google Cast device at row 0 so volume buttons render at known row-0 coords
+                let cast_dev = make_device(1, CastProtocol::GoogleCast);
+                let (cmd_tx, cmd_rx) = mpsc::channel::<SenderCmd>();
+                let (seen_tx, seen_rx) = mpsc::channel::<&'static str>();
+                let worker = thread::spawn(move || {
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            SenderCmd::SetVolume(v) if (v - 0.7).abs() < 0.02 => {
+                                let _ = seen_tx.send("vol70");
+                            }
+                            SenderCmd::SetVolume(v) if (v - 0.8).abs() < 0.02 => {
+                                let _ = seen_tx.send("vol80");
+                            }
+                            SenderCmd::SetVolume(_) => {
+                                let _ = seen_tx.send("vol_other");
+                            }
+                            SenderCmd::Stop => {
+                                let _ = seen_tx.send("stop");
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.devices = vec![cast_dev.clone()];
+                    view.selected_device = Some(0);
+                    view.device_scroll.update_bounds(1, VISIBLE_DEVICE_ROWS);
+                    view.install_sender_session(
+                        cmd_tx,
+                        worker,
+                        ActiveSession {
+                            peer_name: cast_dev.name.clone(),
+                            peer_ip: cast_dev.ip,
+                            protocol: CastProtocol::GoogleCast,
+                            media_title: "Google Cast".into(),
+                            volume_pct: 80,
+                            paused: false,
+                            is_receiving: false,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                });
+                draw(cx);
+
+                // 1. Click btn-vol-down -> 70%
+                click(cx, 297.0, 115.0);
+                assert_eq!(
+                    handle
+                        .update(cx, |v, _, _| v.sender_session.as_ref().map(|s| s.volume_pct))
+                        .unwrap(),
+                    Some(70)
+                );
+                assert_eq!(seen_rx.recv_timeout(Duration::from_secs(1)).ok(), Some("vol70"));
+
+                // 2. Click btn-vol-up -> 80%
+                click(cx, 361.0, 115.0);
+                assert_eq!(
+                    handle
+                        .update(cx, |v, _, _| v.sender_session.as_ref().map(|s| s.volume_pct))
+                        .unwrap(),
+                    Some(80)
+                );
+                assert_eq!(seen_rx.recv_timeout(Duration::from_secs(1)).ok(), Some("vol80"));
+
+                // 3. Click btn-disconnect ("Stop")
+                click(cx, 406.0, 115.0);
+                assert_eq!(seen_rx.recv_timeout(Duration::from_secs(1)).ok(), Some("stop"));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.sender_session.is_none());
+                    assert!(
+                        v.banner
+                            .as_ref()
+                            .is_some_and(|(m, is_err, _)| m == "Stopped casting" && !*is_err)
+                    );
+                });
+
+                // 4. Escape stops active sender session
+                let (cmd_tx2, cmd_rx2) = mpsc::channel::<SenderCmd>();
+                let (stop_tx2, stop_rx2) = mpsc::channel::<()>();
+                let worker2 = thread::spawn(move || {
+                    if let Ok(SenderCmd::Stop) = cmd_rx2.recv() {
+                        let _ = stop_tx2.send(());
+                    }
+                });
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.install_sender_session(
+                        cmd_tx2,
+                        worker2,
+                        ActiveSession {
+                            peer_name: cast_dev.name.clone(),
+                            peer_ip: cast_dev.ip,
+                            protocol: CastProtocol::GoogleCast,
+                            media_title: "Google Cast".into(),
+                            volume_pct: 80,
+                            paused: false,
+                            is_receiving: false,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                });
+                draw(cx);
+                dispatch(cx, key_down("escape"));
+                assert!(stop_rx2.recv_timeout(Duration::from_secs(1)).is_ok());
+                assert!(
+                    handle
+                        .update(cx, |v, _, _| v.sender_session.is_none())
+                        .unwrap()
+                );
+
+                // 5. Remote worker exit wakes view via cx.notify() while idle (Bug 4)
+                let notified = Rc::new(Cell::new(false));
+                let notified_obs = notified.clone();
+                let _sub = handle
+                    .update(cx, |_view, _window, cx| {
+                        let entity = cx.entity().clone();
+                        cx.observe(&entity, move |_, _, _| {
+                            notified_obs.set(true);
+                        })
+                    })
+                    .unwrap();
+
+                let (cmd_tx3, _cmd_rx3) = mpsc::channel::<SenderCmd>();
+                let worker3 = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(40));
+                });
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.install_sender_session(
+                        cmd_tx3,
+                        worker3,
+                        ActiveSession {
+                            peer_name: cast_dev.name.clone(),
+                            peer_ip: cast_dev.ip,
+                            protocol: CastProtocol::AirPlay,
+                            media_title: "AirPlay".into(),
+                            volume_pct: 80,
+                            paused: false,
+                            is_receiving: false,
+                        },
+                        cx,
+                    );
+                });
+                notified.set(false);
+
+                for _ in 0..30 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    let done = handle
+                        .update(cx, |v, _, _| v.sender_session.is_none() && notified.get())
+                        .unwrap();
+                    if done {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        notified.get(),
+                        "remote disconnect must wake view via cx.notify() while idle (Bug 4)"
+                    );
+                    assert!(view.sender_session.is_none());
+                    assert!(
+                        view.banner
+                            .as_ref()
+                            .is_some_and(|(m, is_err, _)| m == "Casting ended" && !*is_err)
+                    );
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless sender session test did not complete");
+    }
+
+    #[test]
+    fn headless_mirror_view_open_dismiss_and_show_window_reopen_flow() {
+        let platform = RenkuPlatform::new_headless_software(5_000);
+        let passed = Rc::new(Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(460.0), px(440.0)), cx);
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    cx.new(|cx| {
+                        CastView::new(
+                            theme,
+                            catalog,
+                            CastTab::Receiver,
+                            ReceiverMode::Off,
+                            false,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+                let click = |cx: &mut gpui::AsyncApp, x: f32, y: f32| {
+                    dispatch(cx, mouse_down(MouseButton::Left, x, y));
+                    dispatch(cx, mouse_up(MouseButton::Left, x, y));
+                    draw(cx);
+                };
+
+                let jpg = make_test_jpeg();
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.receiver.set_mode(ReceiverMode::CurrentNetwork);
+                    view.decode_and_present_photo(Ipv4Addr::LOCALHOST, jpg.clone(), cx);
+                    cx.notify();
+                });
+
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    if handle
+                        .update(cx, |v, _, _| v.mirror_window.is_some())
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+                let mirror_handle = handle
+                    .update(cx, |v, _, _| v.mirror_window)
+                    .unwrap()
+                    .expect("MirrorView must open for received frame");
+
+                // Simulate user closing the MirrorView window directly
+                let _ = cx.update_window(mirror_handle.into(), |_, window, _| {
+                    window.remove_window();
+                });
+
+                // Subsequent frame detects closed window and marks mirror_window_dismissed = true
+                let frame2 = decode_to_render_image(&jpg).expect("decode second frame");
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.present_received_frame(frame2, "AirPlay — 127.0.0.1", false, cx);
+                    assert!(view.mirror_window.is_none());
+                    assert!(view.mirror_window_dismissed);
+                    assert!(view.last_received_jpeg.is_some());
+                    cx.notify();
+                });
+                draw(cx);
+
+                // Click "Show Window" (#reopen-mirror-window) centered in the Receiver status card
+                click(cx, 230.0, 318.0);
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    if handle
+                        .update(cx, |v, _, _| {
+                            !v.mirror_window_dismissed && v.mirror_window.is_some()
+                        })
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(
+                        !view.mirror_window_dismissed,
+                        "Show Window must clear mirror_window_dismissed"
+                    );
+                    assert!(
+                        view.mirror_window.is_some(),
+                        "Show Window must reopen MirrorView from last_received_jpeg"
+                    );
+                    view.close_mirror_window(cx);
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless MirrorView reopen test did not complete");
     }
 }

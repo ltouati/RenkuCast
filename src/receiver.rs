@@ -31,11 +31,44 @@ impl ReceiverMode {
     }
 }
 
+/// Maximum size of a buffered AirPlay photo awaiting user consent (8 MiB,
+/// matching `ReceiverServer`'s `MAX_PHOTO_BODY_BYTES`).
+pub const MAX_PENDING_PHOTO_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum byte length of a buffered `POST /play` URL awaiting user consent.
+pub const MAX_PENDING_URL_BYTES: usize = 2048;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ConsentPayload {
+    #[default]
+    None,
+    Photo(Vec<u8>),
+    PlayUrl(String),
+}
+
+impl ConsentPayload {
+    pub fn bounded_photo(bytes: Vec<u8>) -> Self {
+        if bytes.is_empty() || bytes.len() > MAX_PENDING_PHOTO_BYTES {
+            Self::None
+        } else {
+            Self::Photo(bytes)
+        }
+    }
+
+    pub fn bounded_url(url: String) -> Self {
+        if url.is_empty() || url.len() > MAX_PENDING_URL_BYTES {
+            Self::None
+        } else {
+            Self::PlayUrl(url)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentRequest {
     pub sender_name: String,
     pub sender_ip: Ipv4Addr,
     pub protocol: CastProtocol,
+    pub payload: ConsentPayload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,23 +220,23 @@ impl ReceiverState {
         }
     }
 
-    pub fn accept_pending(&mut self) {
-        if let Some(req) = self.pending_consent.take() {
-            let title = format!("Live {} Session", req.protocol.label());
-            self.active_session = Some(ActiveSession {
-                peer_name: req.sender_name,
-                peer_ip: req.sender_ip,
-                protocol: req.protocol,
-                media_title: title,
-                volume_pct: 75,
-                paused: false,
-                is_receiving: true,
-            });
-        }
+    pub fn accept_pending(&mut self) -> Option<ConsentRequest> {
+        let req = self.pending_consent.take()?;
+        let title = format!("Live {} Session", req.protocol.label());
+        self.active_session = Some(ActiveSession {
+            peer_name: req.sender_name.clone(),
+            peer_ip: req.sender_ip,
+            protocol: req.protocol,
+            media_title: title,
+            volume_pct: 75,
+            paused: false,
+            is_receiving: true,
+        });
+        Some(req)
     }
 
-    pub fn decline_pending(&mut self) {
-        self.pending_consent = None;
+    pub fn decline_pending(&mut self) -> Option<Ipv4Addr> {
+        self.pending_consent.take().map(|req| req.sender_ip)
     }
 
     pub fn rotate_pin(&mut self) {
@@ -245,6 +278,7 @@ mod tests {
             sender_name: "Living Room iPhone".into(),
             sender_ip: Ipv4Addr::new(192, 168, 86, 42),
             protocol: CastProtocol::AirPlay,
+            payload: ConsentPayload::None,
         };
         assert!(st.evaluate_incoming(lan_req.clone(), Some(&st.pin_code.clone())).is_err());
 
@@ -291,5 +325,55 @@ mod tests {
         // Zero / degenerate dimensions fall back cleanly
         let (dw, dh) = compute_mirror_window_size(0, 0);
         assert!(dw >= 280.0 && dh >= 220.0);
+    }
+
+    #[test]
+    fn pending_consent_buffers_bounded_photo_and_url_and_drops_on_decline() {
+        assert_eq!(ConsentPayload::bounded_photo(Vec::new()), ConsentPayload::None);
+        assert_eq!(
+            ConsentPayload::bounded_photo(vec![0u8; MAX_PENDING_PHOTO_BYTES + 1]),
+            ConsentPayload::None
+        );
+        let photo = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        assert_eq!(
+            ConsentPayload::bounded_photo(photo.clone()),
+            ConsentPayload::Photo(photo.clone())
+        );
+
+        assert_eq!(ConsentPayload::bounded_url(String::new()), ConsentPayload::None);
+        assert_eq!(
+            ConsentPayload::bounded_url("x".repeat(MAX_PENDING_URL_BYTES + 1)),
+            ConsentPayload::None
+        );
+        assert_eq!(
+            ConsentPayload::bounded_url("http://192.168.1.5/v.mp4".into()),
+            ConsentPayload::PlayUrl("http://192.168.1.5/v.mp4".into())
+        );
+
+        let mut st = ReceiverState::default();
+        st.set_mode(ReceiverMode::AskFirst);
+        let ip = Ipv4Addr::new(192, 168, 86, 55);
+        st.pending_consent = Some(ConsentRequest {
+            sender_name: "iPhone".into(),
+            sender_ip: ip,
+            protocol: CastProtocol::AirPlay,
+            payload: ConsentPayload::bounded_photo(photo.clone()),
+        });
+        let accepted = st.accept_pending().expect("accept returns buffered request");
+        assert_eq!(accepted.payload, ConsentPayload::Photo(photo));
+        assert!(st.pending_consent.is_none());
+        assert_eq!(st.active_session.as_ref().map(|s| s.peer_ip), Some(ip));
+
+        st.active_session = None;
+        st.pending_consent = Some(ConsentRequest {
+            sender_name: "iPhone".into(),
+            sender_ip: ip,
+            protocol: CastProtocol::AirPlay,
+            payload: ConsentPayload::bounded_url("http://192.168.86.55/clip.mp4".into()),
+        });
+        let declined_ip = st.decline_pending();
+        assert_eq!(declined_ip, Some(ip));
+        assert!(st.pending_consent.is_none());
+        assert!(st.active_session.is_none());
     }
 }

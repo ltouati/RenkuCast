@@ -55,6 +55,7 @@ pub enum ReceiverEvent {
 pub enum ReceiverControl {
     SetMode(ReceiverMode),
     SetPin(Option<String>),
+    DisconnectPeer(Ipv4Addr),
 }
 
 #[derive(Clone)]
@@ -138,6 +139,7 @@ impl ReceiverServer {
             let mut mode = initial_mode;
             let mut required_pin: Option<String> = None;
             let active_conns = Arc::new(AtomicUsize::new(0));
+            let mut active_peers: Vec<(Ipv4Addr, Arc<AtomicBool>)> = Vec::new();
             let lockout = PinLockout::new();
             let mut mdns_responder = MdnsResponder::new(&device_name, actual_port);
             if mode != ReceiverMode::Off {
@@ -153,6 +155,10 @@ impl ReceiverServer {
                             let turned_off = mode != ReceiverMode::Off && next == ReceiverMode::Off;
                             mode = next;
                             if turned_off {
+                                for (_, flag) in &active_peers {
+                                    flag.store(true, Ordering::Release);
+                                }
+                                active_peers.clear();
                                 mdns_responder.stop_advertising();
                             } else if turned_on {
                                 mdns_responder.announce(120);
@@ -161,6 +167,15 @@ impl ReceiverServer {
                         }
                         ReceiverControl::SetPin(pin) => {
                             required_pin = pin;
+                        }
+                        ReceiverControl::DisconnectPeer(target_ip) => {
+                            for (ip, flag) in &active_peers {
+                                if *ip == target_ip {
+                                    flag.store(true, Ordering::Release);
+                                }
+                            }
+                            active_peers
+                                .retain(|(ip, flag)| *ip != target_ip && Arc::strong_count(flag) > 1);
                         }
                     }
                 }
@@ -199,6 +214,9 @@ impl ReceiverServer {
                             );
                             continue;
                         };
+                        active_peers.retain(|(_, flag)| Arc::strong_count(flag) > 1);
+                        let peer_stop = Arc::new(AtomicBool::new(false));
+                        active_peers.push((peer_ip, Arc::clone(&peer_stop)));
                         let cfg = SharedConfig {
                             mode,
                             required_pin: required_pin.clone(),
@@ -211,7 +229,7 @@ impl ReceiverServer {
                         let tx_c = event_tx.clone();
                         thread::spawn(move || {
                             let _guard = guard;
-                            handle_connection(stream, peer_ip, cfg, &stop_c, &tx_c);
+                            handle_connection(stream, peer_ip, cfg, &stop_c, &peer_stop, &tx_c);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -240,6 +258,10 @@ impl ReceiverServer {
 
     pub fn set_pin(&self, pin: Option<String>) {
         let _ = self.ctrl_tx.send(ReceiverControl::SetPin(pin));
+    }
+
+    pub fn disconnect_peer(&self, peer_ip: Ipv4Addr) {
+        let _ = self.ctrl_tx.send(ReceiverControl::DisconnectPeer(peer_ip));
     }
 
     pub fn try_recv_event(&self) -> Option<ReceiverEvent> {
@@ -309,11 +331,16 @@ fn check_pin_auth(
     Ok(())
 }
 
+fn is_stopped(stop: &AtomicBool, peer_stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Acquire) || peer_stop.load(Ordering::Acquire)
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     peer_ip: Ipv4Addr,
     cfg: SharedConfig,
     stop: &AtomicBool,
+    peer_stop: &AtomicBool,
     event_tx: &SyncSender<ReceiverEvent>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -327,13 +354,14 @@ fn handle_connection(
     let mut pending_pv: Option<PairVerifyServer> = None;
     let mut last_activity = Instant::now();
 
-    while !stop.load(Ordering::Acquire) && last_activity.elapsed() < IDLE_CONN_TIMEOUT {
+    while !is_stopped(stop, peer_stop) && last_activity.elapsed() < IDLE_CONN_TIMEOUT {
         let req_res = match read_next_request(
             &mut stream,
             &mut cipher,
             &mut plain_buf,
             &mut enc_buf,
             stop,
+            peer_stop,
         ) {
             Ok(Some(r)) => r,
             Ok(None) => break, // clean EOF or idle timeout
@@ -886,6 +914,7 @@ fn read_next_request(
     plain_buf: &mut Vec<u8>,
     enc_buf: &mut Vec<u8>,
     stop: &AtomicBool,
+    peer_stop: &AtomicBool,
 ) -> Result<Option<(RtspRequest, Vec<u8>)>, String> {
     let idle_deadline = Instant::now() + IDLE_CONN_TIMEOUT;
     let mut req_deadline: Option<Instant> = None;
@@ -894,7 +923,7 @@ fn read_next_request(
         if let Some(pos) = plain_buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
-        if stop.load(Ordering::Acquire) {
+        if is_stopped(stop, peer_stop) {
             return Ok(None);
         }
         if let Some(dl) = req_deadline
@@ -959,7 +988,7 @@ fn read_next_request(
 
     let body_deadline = Instant::now() + REQUEST_DEADLINE;
     while plain_buf.len() < content_len {
-        if stop.load(Ordering::Acquire) || Instant::now() >= body_deadline {
+        if is_stopped(stop, peer_stop) || Instant::now() >= body_deadline {
             return Err("request body timed out".into());
         }
         match fill_plaintext(stream, cipher, plain_buf, enc_buf) {
@@ -1247,6 +1276,38 @@ mod tests {
         }
         assert!(got_photo, "expected ReceiverEvent::PhotoReceived");
         assert!(got_stop, "expected ReceiverEvent::Stopped");
+
+        srv.shutdown();
+    }
+
+    #[test]
+    fn receiver_server_disconnect_peer_closes_active_session() {
+        let mut srv =
+            ReceiverServer::start(0, ReceiverMode::AskFirst, "RenkuOS-Decline".into()).unwrap();
+        srv.set_pin(Some("4242".into()));
+        let port = srv.port;
+        // Let control loop process SetPin before pairing.
+        thread::sleep(Duration::from_millis(40));
+
+        let pending = AirPlayClient::begin_hap_pin_pairing(Ipv4Addr::LOCALHOST, port).unwrap();
+        let mut client = pending.finish_with_pin("4242").unwrap();
+        let fake_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        assert_eq!(client.send_photo(&fake_jpg).unwrap().status_code, 200);
+
+        // User declines peer -> server disconnects active keep-alive connection cleanly.
+        srv.disconnect_peer(Ipv4Addr::LOCALHOST);
+        let mut disconnected = false;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(35));
+            if client.send_options().is_err() {
+                disconnected = true;
+                break;
+            }
+        }
+        assert!(
+            disconnected,
+            "disconnect_peer must tear down the peer's active HAP session"
+        );
 
         srv.shutdown();
     }

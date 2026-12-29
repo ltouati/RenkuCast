@@ -26,6 +26,8 @@ fn print_help() {
     println!();
     println!("Usage: renku-cast [options]");
     println!("  --receiver                          Open directly on the Receiver tab");
+    println!("  --receiver-mode <off|ask|network>   Set initial Receiver access mode (default: off)");
+    println!("  --send-photo <ip[:port]> [pin]      HAP-pair & send a test JPEG via PUT /photo (no stop)");
     println!("  --pair-airplay <ip[:port]>          Probe & HAP-pair with an AirPlay 2 receiver");
     println!("  --pair-airplay-pin <ip[:port]> <p>  Pair with PIN & test encrypted photo/play/stop");
     println!("  --test-castv2 <ip[:port]>           Connect over TLS, status & volume on Cast v2");
@@ -50,20 +52,42 @@ fn parse_ip_port(spec: &str, default_port: u16) -> Result<(Ipv4Addr, u16), Strin
     }
 }
 
+fn encode_synthetic_test_jpeg() -> Result<Vec<u8>, String> {
+    let w = 160u16;
+    let h = 120u16;
+    let mut rgb = vec![0u8; usize::from(w) * usize::from(h) * 3];
+    for y in 0..usize::from(h) {
+        for x in 0..usize::from(w) {
+            let idx = (y * usize::from(w) + x) * 3;
+            rgb[idx] = ((x * 255) / usize::from(w)) as u8;
+            rgb[idx + 1] = ((y * 255) / usize::from(h)) as u8;
+            rgb[idx + 2] = 0x70;
+        }
+    }
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 75);
+    encoder
+        .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
+}
+
 fn main() -> ExitCode {
     let mut initial_tab = CastTab::Sender;
+    let mut initial_receiver_mode = ReceiverMode::Off;
     let mut demo_mode = false;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
     let mut pair_airplay: Option<String> = None;
     let mut pair_airplay_pin: Option<(String, String)> = None;
+    let mut send_photo: Option<(String, Option<String>)> = None;
     let mut test_castv2: Option<String> = None;
     let mut mirror_castv2: Option<String> = None;
     let mut test_receiver = false;
     let mut test_screen_stream = false;
     let mut discover_only = false;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -71,6 +95,28 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--receiver" => initial_tab = CastTab::Receiver,
+            "--receiver-mode" => match args.next().as_deref() {
+                Some("off") => initial_receiver_mode = ReceiverMode::Off,
+                Some("ask") => initial_receiver_mode = ReceiverMode::AskFirst,
+                Some("network") => initial_receiver_mode = ReceiverMode::CurrentNetwork,
+                _ => {
+                    eprintln!("Error: --receiver-mode requires off, ask, or network");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--send-photo" => match args.next() {
+                Some(target) => {
+                    let pin = args
+                        .peek()
+                        .is_some_and(|next| !next.starts_with('-'))
+                        .then(|| args.next().unwrap_or_default());
+                    send_photo = Some((target, pin));
+                }
+                None => {
+                    eprintln!("Error: --send-photo requires <ip[:port]> [pin]");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--demo" => demo_mode = true,
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
@@ -132,6 +178,66 @@ fn main() -> ExitCode {
         }
         println!("[OK] discovered {} device(s)", devices.len());
         return ExitCode::SUCCESS;
+    }
+
+    if let Some((target, pin)) = send_photo {
+        let (ip, port) = match parse_ip_port(&target, 7000) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut client = match pin {
+            Some(p) => {
+                let pending = match AirPlayClient::begin_hap_pin_pairing(ip, port) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[ERROR] begin_hap_pin_pairing failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match pending.finish_with_pin(&p) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[ERROR] finish_with_pin failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            None => match AirPlayClient::connect_hap_transient(ip, port, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[ERROR] connect_hap_transient failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+        let jpeg = match encode_synthetic_test_jpeg() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match client.send_photo(&jpeg) {
+            Ok(r) if r.status_code == 200 => {
+                println!(
+                    "[OK] Sent encrypted PUT /photo to {ip}:{port} ({} bytes, {})",
+                    jpeg.len(),
+                    r.status_line
+                );
+                return ExitCode::SUCCESS;
+            }
+            Ok(r) => {
+                eprintln!("[ERROR] PUT /photo returned {}", r.status_line);
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("[ERROR] PUT /photo failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     if let Some((target, pin)) = pair_airplay_pin {
@@ -492,7 +598,17 @@ fn main() -> ExitCode {
         };
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| CastView::new(theme, catalog, initial_tab, demo_mode, window, cx))
+            cx.new(|cx| {
+                CastView::new(
+                    theme,
+                    catalog,
+                    initial_tab,
+                    initial_receiver_mode,
+                    demo_mode,
+                    window,
+                    cx,
+                )
+            })
         })
         .detach();
     });

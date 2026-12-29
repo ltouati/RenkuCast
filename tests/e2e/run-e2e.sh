@@ -64,12 +64,27 @@ case_castv2_tls_and_mirroring() {
 }
 
 case_mdns_discovery() {
-  if [ -n "$MDNS_PID" ] && /boot/system/bin/renku-mdnsd --help 2>&1 | grep -q -- "--target"; then
-    DISC_OUT="$(/boot/system/apps/Cast --discover)"
-    echo "$DISC_OUT"
-    echo "$DISC_OUT" | grep -q "Mock Apple TV"
-    echo "$DISC_OUT" | grep -q "Mock Chromecast"
+  if [ -z "${RENKU_MOCK_MDNS_PORT:-}" ]; then
+    echo "FAIL: RENKU_MOCK_MDNS_PORT is not set in E2E environment" >&2
+    return 1
   fi
+  if [ ! -x /boot/system/bin/renku-mdnsd ]; then
+    echo "FAIL: /boot/system/bin/renku-mdnsd is missing or not executable" >&2
+    return 1
+  fi
+  if ! /boot/system/bin/renku-mdnsd --help 2>&1 | grep -q -- "--target"; then
+    echo "FAIL: renku-mdnsd does not support --target required for mock mDNS E2E" >&2
+    return 1
+  fi
+  if [ -z "$MDNS_PID" ] || ! kill -0 "$MDNS_PID" 2>/dev/null; then
+    echo "FAIL: renku-mdnsd is not running (see /tmp/cast_mdns.log)" >&2
+    cat /tmp/cast_mdns.log >&2 || true
+    return 1
+  fi
+  DISC_OUT="$(/boot/system/apps/Cast --discover)"
+  echo "$DISC_OUT"
+  echo "$DISC_OUT" | grep -q "Mock Apple TV"
+  echo "$DISC_OUT" | grep -q "Mock Chromecast"
 }
 
 case_gui_send_and_receiver() {
@@ -92,11 +107,76 @@ case_gui_send_and_receiver() {
   wait "$PID" 2>/dev/null || true
 }
 
+case_interactive_receiver_loopback_mirror() {
+  local SIG="application/x-vnd.RenkuOS-Cast"
+  e2e_kill_app "apps/Cast" || true
+  /boot/system/apps/Cast --receiver --receiver-mode network --dark --locale en \
+    < /dev/null > /tmp/cast_recv_mirror.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Cast" 15
+
+  # Wait for live ReceiverServer on port 7000 to respond to GET /info
+  local READY=0
+  for _ in $(seq 1 30); do
+    if curl -fsS http://127.0.0.1:7000/info -o /tmp/cast_live_info.bplist 2>/dev/null; then
+      READY=1
+      break
+    fi
+    sleep 0.5
+  done
+  test "$READY" -eq 1
+  test -s /tmp/cast_live_info.bplist
+
+  local BEFORE_COUNT
+  BEFORE_COUNT="$(hey -o "$SIG" count Windows 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  echo "Cast window count before PUT /photo: ${BEFORE_COUNT}"
+  test "$BEFORE_COUNT" -eq 1
+
+  # Push live encrypted HAP PUT /photo over loopback without sending POST /stop
+  /boot/system/apps/Cast --send-photo 127.0.0.1:7000
+
+  # Wait for MirrorView to open as a second window and verify its title
+  local WIN_COUNT=0
+  for _ in $(seq 1 25); do
+    WIN_COUNT="$(hey -o "$SIG" count Windows 2>/dev/null | tr -d '[:space:]' || echo 0)"
+    if [ "$WIN_COUNT" -ge 2 ]; then
+      break
+    fi
+    sleep 0.4
+  done
+  echo "Cast window count after PUT /photo: ${WIN_COUNT}"
+  test "$WIN_COUNT" -ge 2
+
+  local FOUND_MIRROR=0
+  for idx in 0 1 2; do
+    local TITLE
+    TITLE="$(hey -o "$SIG" get Title of Window "$idx" 2>/dev/null || true)"
+    echo "Window ${idx} title: ${TITLE}"
+    if echo "$TITLE" | grep -q "AirPlay"; then
+      FOUND_MIRROR=1
+      break
+    fi
+  done
+  test "$FOUND_MIRROR" -eq 1
+
+  e2e_screenshot cast_receiver_mirror_live
+  kill -0 "$PID"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Cast"
+  for _ in $(seq 1 10); do
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 0.4
+  done
+  e2e_kill_app "apps/Cast" || true
+  wait "$PID" 2>/dev/null || true
+  ! grep -qi "panicked" /tmp/cast_recv_mirror.log
+}
+
 e2e_run "Full ReceiverServer loopback (/info, HAP SRP-6a, photo 200/415, Off 403)" case_cli_and_receiver_loopback
 e2e_run "Live Haiku BScreen JPEG capture & ScreenStreamServer token 200/404" case_bscreen_stream_and_token_auth
 e2e_run "AirPlay 2 HAP transient & PIN pairing (wrong PIN fail + encrypted photo/play/stop)" case_airplay_transient_and_pin_pairing
 e2e_run "Google Cast v2 TLS (PING, GET_STATUS, SET_VOLUME, LAUNCH, LOAD, STOP)" case_castv2_tls_and_mirroring
 e2e_run "Live mDNS discovery via renku-mdnsd (Mock Apple TV + Mock Chromecast)" case_mdns_discovery
 e2e_run "GUI Send (Light FR) and Receiver (Dark EN)" case_gui_send_and_receiver
+e2e_run "Interactive Receiver loopback PUT /photo opens MirrorView window" case_interactive_receiver_loopback_mirror
 
 [ -n "$MDNS_PID" ] && kill -TERM "$MDNS_PID" 2>/dev/null || true
