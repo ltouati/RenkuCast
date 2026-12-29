@@ -226,7 +226,7 @@ jobs:
     with:
       hpkg_artifact: renku-cast-x86_64-hpkg
       e2e_script: tests/e2e/run-e2e.sh
-      mocks: airplay,mdns
+      mocks: airplay,castv2,mdns
       companion_repos: ltouati/RenkuMdns
 
   publish-release:

@@ -11,26 +11,32 @@ use gpui_renku::RenkuPlatform;
 use renku_cast::airplay_client::AirPlayClient;
 use renku_cast::castv2_client::CastV2Client;
 use renku_cast::i18n::{APP_SIGNATURE, Catalog};
+use renku_cast::mdns::discover_lan_devices;
 use renku_cast::receiver::ReceiverMode;
 use renku_cast::receiver_server::ReceiverServer;
-use renku_cast::stream_server::ScreenStreamServer;
+use renku_cast::stream_server::{ScreenStreamServer, encode_screen_jpeg};
 use renku_kit::HaikuTheme;
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
 use std::process::ExitCode;
+use std::time::Duration;
 
 fn print_help() {
     println!("Cast — Pure-Rust AirPlay 2 & Google Cast v2 Sender/Receiver for RenkuOS");
     println!();
     println!("Usage: renku-cast [options]");
-    println!("  --receiver                 Open directly on the Receiver tab");
-    println!("  --pair-airplay <ip[:port]> Probe & HAP-pair with an AirPlay 2 receiver");
-    println!("  --test-castv2 <ip[:port]>  Connect over TLS & query status on Google Cast v2");
-    println!("  --mirror-castv2 <ip[:port]> Launch Default Media Receiver & mirror live screen (8s)");
-    println!("  --test-receiver            Run loopback self-test on RenkuCast Receiver");
-    println!("  --demo                     Populate sample LAN devices & consent request");
-    println!("  --dark / --light           Force Dark or Light theme");
-    println!("  --locale <locale>          Override locale");
-    println!("  -h, --help                 Show this help message");
+    println!("  --receiver                          Open directly on the Receiver tab");
+    println!("  --pair-airplay <ip[:port]>          Probe & HAP-pair with an AirPlay 2 receiver");
+    println!("  --pair-airplay-pin <ip[:port]> <p>  Pair with PIN & test encrypted photo/play/stop");
+    println!("  --test-castv2 <ip[:port]>           Connect over TLS, status & volume on Cast v2");
+    println!("  --mirror-castv2 <ip[:port]>         Launch Default Media Receiver & mirror screen");
+    println!("  --test-receiver                     Run full loopback self-test on ReceiverServer");
+    println!("  --test-screen-stream                Test live screen JPEG grab & HTTP token guard");
+    println!("  --discover                          Discover LAN AirPlay/Cast devices via mDNS");
+    println!("  --demo                              Populate sample LAN devices & consent request");
+    println!("  --dark / --light                    Force Dark or Light theme");
+    println!("  --locale <locale>                   Override locale");
+    println!("  -h, --help                          Show this help message");
 }
 
 fn parse_ip_port(spec: &str, default_port: u16) -> Result<(Ipv4Addr, u16), String> {
@@ -50,9 +56,12 @@ fn main() -> ExitCode {
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
     let mut pair_airplay: Option<String> = None;
+    let mut pair_airplay_pin: Option<(String, String)> = None;
     let mut test_castv2: Option<String> = None;
     let mut mirror_castv2: Option<String> = None;
     let mut test_receiver = false;
+    let mut test_screen_stream = false;
+    let mut discover_only = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -79,6 +88,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--pair-airplay-pin" => match (args.next(), args.next()) {
+                (Some(t), Some(p)) => pair_airplay_pin = Some((t, p)),
+                _ => {
+                    eprintln!("Error: --pair-airplay-pin requires <ip[:port]> <pin>");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--test-castv2" => match args.next() {
                 Some(v) => test_castv2 = Some(v),
                 None => {
@@ -94,11 +110,75 @@ fn main() -> ExitCode {
                 }
             },
             "--test-receiver" => test_receiver = true,
+            "--test-screen-stream" => test_screen_stream = true,
+            "--discover" => discover_only = true,
             other => {
                 eprintln!("Error: unknown option '{other}' (use --help)");
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if discover_only {
+        let devices = discover_lan_devices(Duration::from_secs(2));
+        for d in &devices {
+            println!(
+                "[DEVICE] name={} proto={} ip={} port={}",
+                d.name,
+                d.protocol.label(),
+                d.ip,
+                d.port
+            );
+        }
+        println!("[OK] discovered {} device(s)", devices.len());
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some((target, pin)) = pair_airplay_pin {
+        let (ip, port) = match parse_ip_port(&target, 7000) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let pending = match AirPlayClient::begin_hap_pin_pairing(ip, port) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ERROR] begin_hap_pin_pairing failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut client = match pending.finish_with_pin(&pin) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ERROR] finish_with_pin failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "[OK] PIN pairing succeeded on {ip}:{port} (encrypted={})",
+            client.is_encrypted()
+        );
+        if let Err(e) = client.send_options() {
+            eprintln!("[ERROR] encrypted OPTIONS failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        let jpeg = encode_screen_jpeg(160, 120, 60).unwrap_or_else(|_| vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        if let Err(e) = client.send_photo(&jpeg) {
+            eprintln!("[ERROR] encrypted PUT /photo failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = client.send_play("http://127.0.0.1/e2e.mp4", 0.0) {
+            eprintln!("[ERROR] encrypted POST /play failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = client.send_stop() {
+            eprintln!("[ERROR] encrypted POST /stop failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("[OK] Encrypted OPTIONS + photo + play + stop succeeded");
+        return ExitCode::SUCCESS;
     }
 
     if let Some(target) = pair_airplay {
@@ -145,8 +225,16 @@ fn main() -> ExitCode {
                 println!("[OK] Google Cast v2 TLS + CONNECT + PING/PONG succeeded on {ip}:{port}");
                 match client.get_status() {
                     Ok(status) => println!("[OK] RECEIVER_STATUS: {status}"),
-                    Err(e) => println!("[WARN] GET_STATUS: {e}"),
+                    Err(e) => {
+                        eprintln!("[ERROR] GET_STATUS: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
+                if let Err(e) = client.set_volume(0.65) {
+                    eprintln!("[ERROR] SET_VOLUME: {e}");
+                    return ExitCode::FAILURE;
+                }
+                println!("[OK] SET_VOLUME 0.65 sent");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -183,7 +271,7 @@ fn main() -> ExitCode {
                     ) {
                         Ok(status) => {
                             println!("[OK] LOAD accepted: {status}");
-                            for _ in 0..16 {
+                            for _ in 0..4 {
                                 std::thread::sleep(std::time::Duration::from_millis(500));
                                 if client.keepalive_tick().is_err() {
                                     break;
@@ -213,6 +301,69 @@ fn main() -> ExitCode {
         return res;
     }
 
+    if test_screen_stream {
+        let jpeg = match encode_screen_jpeg(320, 240, 70) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[ERROR] encode_screen_jpeg failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+            eprintln!("[ERROR] invalid JPEG header from screen capture");
+            return ExitCode::FAILURE;
+        }
+        let mut srv = match ScreenStreamServer::start(Ipv4Addr::LOCALHOST, 4) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[ERROR] ScreenStreamServer start failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let snap_path = srv
+            .mjpeg_url
+            .split('/')
+            .skip(3)
+            .collect::<Vec<_>>()
+            .join("/")
+            .replace("screen.mjpg", "screen.jpg");
+        let port = srv.port;
+        let fetch = |path: &str| -> Result<Vec<u8>, String> {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| format!("connect: {e}"))?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            write!(s, "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .map_err(|e| format!("write: {e}"))?;
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).map_err(|e| format!("read: {e}"))?;
+            Ok(out)
+        };
+        let ok_resp = fetch(&snap_path);
+        let bad_resp = fetch("invalid-token/screen.jpg");
+        srv.shutdown();
+        match (ok_resp, bad_resp) {
+            (Ok(ok_b), Ok(bad_b))
+                if ok_b.starts_with(b"HTTP/1.1 200")
+                    && ok_b.windows(2).any(|w| w == [0xFF, 0xD8])
+                    && bad_b.starts_with(b"HTTP/1.1 404") =>
+            {
+                println!(
+                    "[OK] ScreenStreamServer live screen JPEG ({} bytes) + bad-token 404 verified",
+                    jpeg.len()
+                );
+                return ExitCode::SUCCESS;
+            }
+            (a, b) => {
+                eprintln!(
+                    "[ERROR] ScreenStreamServer check failed: ok={:?} bad={:?}",
+                    a.map(|v| v.len()),
+                    b.map(|v| v.len())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if test_receiver {
         let mut srv = match ReceiverServer::start(0, ReceiverMode::CurrentNetwork, "RenkuOS".into()) {
             Ok(s) => s,
@@ -222,23 +373,62 @@ fn main() -> ExitCode {
             }
         };
         let port = srv.port;
-        let play_res = AirPlayClient::send_legacy_play(
-            Ipv4Addr::LOCALHOST,
-            port,
-            "http://127.0.0.1/test.mp4",
-        );
+        let run_checks = || -> Result<(), String> {
+            let info = AirPlayClient::probe_info(Ipv4Addr::LOCALHOST, port)?;
+            if info.status_code != 200 || info.body.is_empty() {
+                return Err(format!("GET /info bad status {}", info.status_line));
+            }
+            let play = AirPlayClient::send_legacy_play(
+                Ipv4Addr::LOCALHOST,
+                port,
+                "http://127.0.0.1/test.mp4",
+            )?;
+            if play.status_code != 200 {
+                return Err(format!("legacy /play returned {}", play.status_line));
+            }
+            let mut cli = AirPlayClient::connect_hap_transient(Ipv4Addr::LOCALHOST, port, None)?;
+            if !cli.is_encrypted() {
+                return Err("expected encrypted HAP channel on loopback receiver".into());
+            }
+            let opt = cli.send_options()?;
+            if opt.status_code != 200 {
+                return Err(format!("encrypted OPTIONS returned {}", opt.status_line));
+            }
+            let jpeg = encode_screen_jpeg(128, 96, 60).unwrap_or_else(|_| vec![0xFF, 0xD8, 0xFF, 0xD9]);
+            let ph_ok = cli.send_photo(&jpeg)?;
+            if ph_ok.status_code != 200 {
+                return Err(format!("valid PUT /photo returned {}", ph_ok.status_line));
+            }
+            let ph_bad = cli.send_photo(b"NOT_AN_IMAGE_PAYLOAD")?;
+            if ph_bad.status_code != 415 {
+                return Err(format!("invalid PUT /photo expected 415, got {}", ph_bad.status_code));
+            }
+            let stop_r = cli.send_stop()?;
+            if stop_r.status_code != 200 {
+                return Err(format!("POST /stop returned {}", stop_r.status_line));
+            }
+            srv.set_mode(ReceiverMode::Off);
+            let off_r = AirPlayClient::send_legacy_play(
+                Ipv4Addr::LOCALHOST,
+                port,
+                "http://127.0.0.1/test.mp4",
+            )?;
+            if off_r.status_code != 403 {
+                return Err(format!("ReceiverMode::Off expected 403, got {}", off_r.status_code));
+            }
+            Ok(())
+        };
+        let res = run_checks();
         srv.shutdown();
-        return match play_res {
-            Ok(r) if r.status_code == 200 => {
-                println!("[OK] RenkuCast Receiver loopback POST /play -> 200 OK (port {port})");
+        return match res {
+            Ok(()) => {
+                println!(
+                    "[OK] RenkuCast Receiver full loopback self-test passed (info, legacy /play, HAP SRP-6a encrypted OPTIONS/photo 200+415/stop, Off 403 on port {port})"
+                );
                 ExitCode::SUCCESS
             }
-            Ok(r) => {
-                eprintln!("[ERROR] Receiver returned {}", r.status_line);
-                ExitCode::FAILURE
-            }
             Err(e) => {
-                eprintln!("[ERROR] Receiver test failed: {e}");
+                eprintln!("[ERROR] Receiver self-test failed: {e}");
                 ExitCode::FAILURE
             }
         };
