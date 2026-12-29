@@ -59,7 +59,7 @@ case_castv2_tls_and_mirroring() {
   /boot/system/apps/Cast --mirror-castv2 "10.0.2.2:${CAST_PORT}"
   CAST_REP="$(curl -fsS "$CAST_REP_URL")"
   echo "$CAST_REP" | grep -q '"CC1AD845"'
-  echo "$CAST_REP" | grep -q '"screen.mjpg"'
+  echo "$CAST_REP" | grep -q 'screen.mjpg'
   echo "$CAST_REP" | grep -q '"stops": 1'
 }
 

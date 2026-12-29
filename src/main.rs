@@ -412,12 +412,12 @@ fn main() -> ExitCode {
                 )
                 .map_err(|e| format!("write 415 req: {e}"))?;
                 raw.write_all(bad_body).map_err(|e| format!("write 415 body: {e}"))?;
-                let mut resp = Vec::new();
-                raw.read_to_end(&mut resp).map_err(|e| format!("read 415 resp: {e}"))?;
-                if !resp.starts_with(b"HTTP/1.1 415") {
+                let mut resp = [0u8; 256];
+                let n = raw.read(&mut resp).map_err(|e| format!("read 415 resp: {e}"))?;
+                if !resp[..n].starts_with(b"HTTP/1.1 415") {
                     return Err(format!(
                         "invalid PUT /photo expected HTTP/1.1 415, got {:?}",
-                        String::from_utf8_lossy(&resp[..resp.len().min(64)])
+                        String::from_utf8_lossy(&resp[..n.min(64)])
                     ));
                 }
             }
