@@ -128,7 +128,7 @@ case_interactive_receiver_loopback_mirror() {
   test -s /tmp/cast_live_info.bplist
 
   local BEFORE_COUNT
-  BEFORE_COUNT="$(hey -o "$SIG" count Windows 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  BEFORE_COUNT="$(hey -o "$SIG" count Window 2>/dev/null | tr -d '[:space:]' || echo 0)"
   echo "Cast window count before PUT /photo: ${BEFORE_COUNT}"
   test "$BEFORE_COUNT" -eq 1
 
@@ -138,7 +138,7 @@ case_interactive_receiver_loopback_mirror() {
   # Wait for MirrorView to open as a second window and verify its title
   local WIN_COUNT=0
   for _ in $(seq 1 25); do
-    WIN_COUNT="$(hey -o "$SIG" count Windows 2>/dev/null | tr -d '[:space:]' || echo 0)"
+    WIN_COUNT="$(hey -o "$SIG" count Window 2>/dev/null | tr -d '[:space:]' || echo 0)"
     if [ "$WIN_COUNT" -ge 2 ]; then
       break
     fi
