@@ -399,9 +399,27 @@ fn main() -> ExitCode {
             if ph_ok.status_code != 200 {
                 return Err(format!("valid PUT /photo returned {}", ph_ok.status_line));
             }
-            let ph_bad = cli.send_photo(b"NOT_AN_IMAGE_PAYLOAD")?;
-            if ph_bad.status_code != 415 {
-                return Err(format!("invalid PUT /photo expected 415, got {}", ph_bad.status_code));
+            // Test server-side 415 Unsupported Media Type directly over HTTP
+            {
+                let mut raw = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .map_err(|e| format!("raw connect for 415 check: {e}"))?;
+                let _ = raw.set_read_timeout(Some(Duration::from_secs(5)));
+                let bad_body = b"NOT_AN_IMAGE_PAYLOAD";
+                write!(
+                    raw,
+                    "PUT /photo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bad_body.len()
+                )
+                .map_err(|e| format!("write 415 req: {e}"))?;
+                raw.write_all(bad_body).map_err(|e| format!("write 415 body: {e}"))?;
+                let mut resp = Vec::new();
+                raw.read_to_end(&mut resp).map_err(|e| format!("read 415 resp: {e}"))?;
+                if !resp.starts_with(b"HTTP/1.1 415") {
+                    return Err(format!(
+                        "invalid PUT /photo expected HTTP/1.1 415, got {:?}",
+                        String::from_utf8_lossy(&resp[..resp.len().min(64)])
+                    ));
+                }
             }
             let stop_r = cli.send_stop()?;
             if stop_r.status_code != 200 {

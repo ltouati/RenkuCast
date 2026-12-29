@@ -1,14 +1,30 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#include <Application.h>
 #include <Bitmap.h>
 #include <InterfaceDefs.h>
 #include <Screen.h>
 #include <limits.h>
 #include <memory>
+#include <mutex>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+namespace {
+std::mutex gCliAppMutex;
+BApplication* gCliApp = nullptr;
+
+void ensure_haiku_app() noexcept {
+    if (be_app != nullptr)
+        return;
+    std::lock_guard<std::mutex> lock(gCliAppMutex);
+    if (be_app == nullptr && gCliApp == nullptr) {
+        gCliApp = new (std::nothrow) BApplication("application/x-vnd.RenkuOS-Cast");
+    }
+}
+} // namespace
 
 extern "C" {
 
@@ -30,6 +46,7 @@ int renku_cast_grab_screen_rgb(
     memset(out, 0, sizeof(*out));
 
     try {
+        ensure_haiku_app();
         BScreen screen(B_MAIN_SCREEN_ID);
         if (!screen.IsValid())
             return -2;
