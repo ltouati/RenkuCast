@@ -36,6 +36,7 @@ fn print_help() {
     println!("  --mirror-castv2 <ip[:port]>         Launch Default Media Receiver & mirror screen");
     println!("  --test-receiver                     Run full loopback self-test on ReceiverServer");
     println!("  --test-screen-stream                Test live screen JPEG grab & HTTP token guard");
+    println!("  --test-gui-capture-quit             Test GUI BApplication screen capture + clean quit");
     println!("  --discover                          Discover LAN AirPlay/Cast devices via mDNS");
     println!("  --demo                              Populate sample LAN devices & consent request");
     println!("  --dark / --light                    Force Dark or Light theme");
@@ -88,6 +89,7 @@ fn main() -> ExitCode {
     let mut mirror_castv2: Option<String> = None;
     let mut test_receiver = false;
     let mut test_screen_stream = false;
+    let mut test_gui_capture_quit = false;
     let mut discover_only = false;
 
     let mut args = std::env::args().skip(1).peekable();
@@ -177,6 +179,7 @@ fn main() -> ExitCode {
             },
             "--test-receiver" => test_receiver = true,
             "--test-screen-stream" => test_screen_stream = true,
+            "--test-gui-capture-quit" => test_gui_capture_quit = true,
             "--discover" => discover_only = true,
             other => {
                 eprintln!("Error: unknown option '{other}' (use --help)");
@@ -718,6 +721,45 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    if test_gui_capture_quit {
+        let platform = match RenkuPlatform::new(APP_SIGNATURE) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ERROR] RenkuPlatform init failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let captured_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured_cb = std::sync::Arc::clone(&captured_ok);
+        Application::with_platform(platform).run(move |cx| {
+            cx.on_app_quit(|_| {
+                renku_screen_grab::shutdown_screen_cache();
+                async {}
+            })
+            .detach();
+            if let Ok(jpeg) = encode_screen_jpeg(320, 240, 70)
+                && jpeg.len() >= 4
+                && jpeg[0] == 0xFF
+                && jpeg[1] == 0xD8
+                && let Ok(mut srv) = ScreenStreamServer::start(Ipv4Addr::LOCALHOST, 4)
+            {
+                let _ = srv.enable_hls_hardware();
+                srv.shutdown();
+                // Trigger one more capture right before quitting so gCachedBitmap is populated at quit time.
+                if encode_screen_jpeg(320, 240, 70).is_ok() {
+                    captured_cb.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            cx.quit();
+        });
+        if !captured_ok.load(std::sync::atomic::Ordering::Acquire) {
+            eprintln!("[ERROR] GUI capture-then-quit self-test failed to capture screen");
+            return ExitCode::FAILURE;
+        }
+        println!("[OK] GUI BApplication screen capture + clean quit verified");
+        return ExitCode::SUCCESS;
     }
 
     let catalog = Catalog::load_for_locale(locale_override.as_deref());

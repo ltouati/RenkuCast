@@ -7,9 +7,10 @@
 #include <Bitmap.h>
 #include <InterfaceDefs.h>
 #include <Screen.h>
+#include <atomic>
 #include <limits.h>
-#include <memory>
 #include <mutex>
+#include <new>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,22 +18,62 @@
 namespace {
 std::mutex gCliAppMutex;
 BApplication* gCliApp = nullptr;
+std::atomic<bool> gAppSeen{false};
+std::atomic<bool> gShuttingDown{false};
 
 // Reusable BBitmap capture buffer (modeled on HaikuRemoteDesktop's ScreenCapture.cpp):
 // avoids per-frame 20+ MB BBitmap / kernel area creation & teardown by reusing one
 // pre-allocated BBitmap with BScreen::ReadBitmap() whenever screen dimensions match.
+//
+// IMPORTANT: Must remain a raw pointer (never a file-scope std::unique_ptr<BBitmap>)
+// because Haiku's BBitmap::_CleanUp() invokes debugger() if destroyed during
+// __cxa_finalize() after BApplication / app_server has already shut down.
+// Instead, callers release it explicitly via renku_cast_release_screen_cache()
+// while be_app is still alive, and team exit reclaims any remaining server state.
 std::mutex gCaptureMutex;
-std::unique_ptr<BBitmap> gCachedBitmap;
+BBitmap* gCachedBitmap = nullptr;
 uint32_t gCachedW = 0;
 uint32_t gCachedH = 0;
 
-void ensure_haiku_app() noexcept {
-    if (be_app != nullptr)
-        return;
+bool ensure_haiku_app() noexcept {
+    if (gShuttingDown.load(std::memory_order_acquire))
+        return false;
+    if (be_app != nullptr) {
+        gAppSeen.store(true, std::memory_order_release);
+        return true;
+    }
+    // If a GUI BApplication existed previously and has already been torn down,
+    // never construct a replacement BApplication during process exit.
+    if (gAppSeen.load(std::memory_order_acquire))
+        return false;
     std::lock_guard<std::mutex> lock(gCliAppMutex);
-    if (be_app == nullptr && gCliApp == nullptr) {
+    if (gShuttingDown.load(std::memory_order_acquire))
+        return false;
+    if (be_app != nullptr) {
+        gAppSeen.store(true, std::memory_order_release);
+        return true;
+    }
+    if (gAppSeen.load(std::memory_order_acquire))
+        return false;
+    if (gCliApp == nullptr) {
         gCliApp = new (std::nothrow) BApplication("application/x-vnd.RenkuOS-Cast");
     }
+    if (be_app != nullptr) {
+        gAppSeen.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void delete_cached_bitmap_locked() noexcept {
+    if (gCachedBitmap != nullptr) {
+        if (be_app != nullptr) {
+            delete gCachedBitmap;
+        }
+        gCachedBitmap = nullptr;
+    }
+    gCachedW = 0;
+    gCachedH = 0;
 }
 
 // Caller must hold gCaptureMutex. Ensures gCachedBitmap matches the current
@@ -44,7 +85,8 @@ int capture_into_cached_bitmap_locked(
     uint32_t* out_h,
     uint32_t* out_bpr
 ) noexcept {
-    ensure_haiku_app();
+    if (!ensure_haiku_app())
+        return -2;
     BScreen screen(B_MAIN_SCREEN_ID);
     if (!screen.IsValid())
         return -2;
@@ -58,32 +100,31 @@ int capture_into_cached_bitmap_locked(
     uint32_t h = (uint32_t)ih + 1;
 
     if (!gCachedBitmap || gCachedW != w || gCachedH != h) {
-        gCachedBitmap.reset();
-        gCachedW = 0;
-        gCachedH = 0;
-        std::unique_ptr<BBitmap> fresh(
-            new (std::nothrow) BBitmap(BRect(0, 0, (float)(w - 1), (float)(h - 1)), B_RGB32)
-        );
-        if (!fresh || fresh->InitCheck() != B_OK)
+        delete_cached_bitmap_locked();
+        BBitmap* fresh = new (std::nothrow)
+            BBitmap(BRect(0, 0, (float)(w - 1), (float)(h - 1)), B_RGB32);
+        if (!fresh || fresh->InitCheck() != B_OK) {
+            if (fresh && be_app != nullptr)
+                delete fresh;
             return -5;
-        gCachedBitmap = std::move(fresh);
+        }
+        gCachedBitmap = fresh;
         gCachedW = w;
         gCachedH = h;
     }
 
-    status_t st = screen.ReadBitmap(gCachedBitmap.get(), include_cursor);
+    status_t st = screen.ReadBitmap(gCachedBitmap, include_cursor);
     if (st != B_OK) {
         // Fallback to GetBitmap if ReadBitmap fails (e.g. unexpected color space).
         BBitmap* raw_bmp = nullptr;
         if (screen.GetBitmap(&raw_bmp, include_cursor) != B_OK || !raw_bmp)
             return -3;
-        gCachedBitmap.reset(raw_bmp);
+        delete_cached_bitmap_locked();
+        gCachedBitmap = raw_bmp;
         BRect b = gCachedBitmap->Bounds();
         if (b.IntegerWidth() < 0 || b.IntegerHeight() < 0
             || b.IntegerWidth() >= 16384 || b.IntegerHeight() >= 16384) {
-            gCachedBitmap.reset();
-            gCachedW = 0;
-            gCachedH = 0;
+            delete_cached_bitmap_locked();
             return -4;
         }
         gCachedW = (uint32_t)b.IntegerWidth() + 1;
@@ -116,7 +157,8 @@ int renku_cast_query_screen_size(uint32_t* out_w, uint32_t* out_h) noexcept {
     if (!out_w || !out_h)
         return -1;
     try {
-        ensure_haiku_app();
+        if (!ensure_haiku_app())
+            return -2;
         BScreen screen(B_MAIN_SCREEN_ID);
         if (!screen.IsValid())
             return -2;
@@ -255,6 +297,17 @@ int renku_cast_grab_screen_rgb(
 void renku_cast_free_screen_rgb(uint8_t* ptr) noexcept {
     if (ptr)
         free(ptr);
+}
+
+void renku_cast_release_screen_cache(int32_t mark_shutdown) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(gCaptureMutex);
+        if (mark_shutdown != 0) {
+            gShuttingDown.store(true, std::memory_order_release);
+        }
+        delete_cached_bitmap_locked();
+    } catch (...) {
+    }
 }
 
 } // extern "C"

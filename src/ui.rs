@@ -180,10 +180,15 @@ impl CastView {
         let entity_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             let _ = entity_close.update(cx, |view, cx| {
-                view.close_mirror_window(cx);
+                view.shutdown_before_quit(cx);
             });
             true
         });
+        cx.on_app_quit(move |view, cx| {
+            view.shutdown_before_quit(cx);
+            async {}
+        })
+        .detach();
         let mut view = Self {
             focus_handle,
             theme,
@@ -643,6 +648,21 @@ impl CastView {
             let _ = worker.join();
         }
         self.sender_session = None;
+    }
+
+    /// Tears down any active cast/receiver session and releases the cached
+    /// Haiku `BBitmap` while `be_app` is still alive, before `BApplication` exits.
+    fn shutdown_before_quit(&mut self, cx: &mut Context<Self>) {
+        self.close_mirror_window(cx);
+        self.disconnect_active_session_sync();
+        self._receiver_poll_task = None;
+        if let Some(mut comp) = self.companion_receiver.take() {
+            comp.stop();
+        }
+        if let Some(mut srv) = self.receiver_server.take() {
+            srv.shutdown();
+        }
+        renku_screen_grab::shutdown_screen_cache();
     }
 
     fn close_mirror_window(&mut self, cx: &mut Context<Self>) {

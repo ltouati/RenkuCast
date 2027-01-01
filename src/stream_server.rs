@@ -208,6 +208,7 @@ impl ScreenStreamServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        renku_screen_grab::release_screen_cache();
     }
 }
 

@@ -81,6 +81,7 @@ mod haiku_ffi {
             out: *mut ScreenGrabRgb,
         ) -> i32;
         fn renku_cast_free_screen_rgb(ptr: *mut u8);
+        fn renku_cast_release_screen_cache(mark_shutdown: i32);
 
         fn renku_cast_venus_h264_create(
             max_w: u32,
@@ -147,6 +148,10 @@ mod haiku_ffi {
             height: raw.height,
             rgb,
         })
+    }
+
+    pub fn release_cache(mark_shutdown: bool) {
+        unsafe { renku_cast_release_screen_cache(i32::from(mark_shutdown)) };
     }
 
     pub(super) struct VenusSessionHandle {
@@ -280,6 +285,21 @@ impl VenusH264Encoder {
     }
 }
 
+/// Releases the cached `BBitmap` used by `BScreen::ReadBitmap()` while `be_app`
+/// is still alive (e.g. when a casting session stops) so memory is reclaimed
+/// immediately without blocking future captures.
+pub fn release_screen_cache() {
+    #[cfg(target_os = "haiku")]
+    haiku_ffi::release_cache(false);
+}
+
+/// Permanently releases the cached `BBitmap` before `BApplication` exits and
+/// prevents any background worker from allocating new `BBitmap`s during shutdown.
+pub fn shutdown_screen_cache() {
+    #[cfg(target_os = "haiku")]
+    haiku_ffi::release_cache(true);
+}
+
 /// Captures the main screen as an RGB24 frame scaled to fit within `max_w x max_h`.
 pub fn grab_screen_rgb(max_w: u32, max_h: u32, include_cursor: bool) -> Result<RgbFrame, String> {
     #[cfg(target_os = "haiku")]
@@ -323,5 +343,20 @@ mod tests {
     #[test]
     fn venus_encoder_returns_none_gracefully_on_non_haiku_host() {
         assert!(VenusH264Encoder::try_open(1024, 640, 260, 8).is_none());
+    }
+
+    #[test]
+    fn screen_grab_cpp_has_no_static_bbitmap_destructor() {
+        // Haiku libbe.so BBitmap::~BBitmap() calls debugger() if run during
+        // __cxa_finalize after BApplication / app_server has shut down.
+        let cpp = include_str!("../cpp/screen_grab.cpp");
+        assert!(
+            !cpp.contains("unique_ptr<BBitmap> gCachedBitmap"),
+            "gCachedBitmap must not be a global std::unique_ptr<BBitmap> (crashes in BBitmap::_CleanUp on app quit)"
+        );
+        assert!(cpp.contains("renku_cast_release_screen_cache"));
+        release_screen_cache();
+        let _ = grab_screen_rgb(160, 90, true).unwrap();
+        shutdown_screen_cache();
     }
 }

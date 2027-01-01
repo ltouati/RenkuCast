@@ -30,6 +30,7 @@ case_cli_and_receiver_loopback() {
 
 case_bscreen_stream_and_token_auth() {
   /boot/system/apps/Cast --test-screen-stream
+  /boot/system/apps/Cast --test-gui-capture-quit
 }
 
 case_airplay_transient_and_pin_pairing() {
