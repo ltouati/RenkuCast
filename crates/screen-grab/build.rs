@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=cpp/screen_grab.h");
     println!("cargo:rerun-if-changed=cpp/screen_grab.cpp");
+    println!("cargo:rerun-if-changed=cpp/venus_h264.cpp");
     println!("cargo:rerun-if-env-changed=HAIKU_SYSROOT");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "haiku" {
@@ -13,6 +15,7 @@ fn main() {
         build
             .cpp(true)
             .file("cpp/screen_grab.cpp")
+            .file("cpp/venus_h264.cpp")
             .flag("-std=c++17")
             .flag("-O2");
 

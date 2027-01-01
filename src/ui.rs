@@ -2404,6 +2404,9 @@ fn start_airplay_streaming_session_with_log(
     let mut fallback_srv = if !photo_ok {
         let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
         if client.has_pair_verify_secret() {
+            if let Some(hw) = srv.enable_hls_hardware() {
+                sender_log(&mut slog, &format!("HLS hardware encoder active: {hw}"));
+            }
             sender_log(
                 &mut slog,
                 &format!(

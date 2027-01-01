@@ -308,6 +308,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Some(hw) = srv.enable_hls_hardware() {
+            println!("[INFO] HLS hardware encoder active: {hw}");
+        }
         let jpeg = encode_screen_jpeg(160, 120, 60).unwrap_or_else(|_| vec![0xFF, 0xD8, 0xFF, 0xD9]);
         let photo_status = client.send_photo(&jpeg).map(|r| r.status_code).unwrap_or(501);
         println!("[INFO] PUT /photo status={photo_status}; starting AirPlay 2 VideoV2 HLS");
@@ -553,6 +556,13 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let hw_backend = srv.enable_hls_hardware();
+        if hw_backend.is_some() {
+            let wait_start = std::time::Instant::now();
+            while !srv.has_ready_hw_gop() && wait_start.elapsed() < Duration::from_millis(1600) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let snap_path = srv
             .mjpeg_url
             .split('/')
@@ -602,9 +612,10 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 println!(
-                    "[OK] ScreenStreamServer live screen JPEG ({} bytes) + HLS MPEG-TS ({} bytes) + bad-token 404 verified",
+                    "[OK] ScreenStreamServer live screen JPEG ({} bytes) + HLS MPEG-TS ({} bytes, backend={}) + bad-token 404 verified",
                     jpeg.len(),
-                    ts_body.len()
+                    ts_body.len(),
+                    hw_backend.as_deref().unwrap_or("sw-h264")
                 );
                 return ExitCode::SUCCESS;
             }

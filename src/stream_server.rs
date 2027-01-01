@@ -9,13 +9,16 @@
 
 use crate::airplay::constant_time_eq;
 use crate::hap::csprng_bytes;
-use crate::hls_h264::{build_live_hls_playlist, encode_screen_hls_segment};
+use crate::hls_h264::{
+    HlsGop, VenusHlsProducer, build_live_hls_playlist, encode_screen_hls_segment,
+    mux_hls_gop_segment,
+};
 use crate::receiver::is_lan_ipv4;
 use jpeg_encoder::{ColorType, Encoder};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -69,6 +72,8 @@ pub struct ScreenStreamServer {
     pub snapshot_url: String,
     pub hls_url: String,
     stop: Arc<AtomicBool>,
+    latest_hw_gop: Arc<RwLock<Option<Arc<HlsGop>>>>,
+    hw_producer: Option<VenusHlsProducer>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -100,6 +105,8 @@ impl ScreenStreamServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let latest_hw_gop: Arc<RwLock<Option<Arc<HlsGop>>>> = Arc::new(RwLock::new(None));
+        let latest_hw_gop_bg = Arc::clone(&latest_hw_gop);
         let active_clients = Arc::new(AtomicUsize::new(0));
         let frame_interval = Duration::from_millis(1000 / u64::from(fps.clamp(1, 15)));
 
@@ -129,9 +136,17 @@ impl ScreenStreamServer {
                         };
                         let token_c = token.clone();
                         let stop_c = Arc::clone(&stop_bg);
+                        let gop_c = Arc::clone(&latest_hw_gop_bg);
                         thread::spawn(move || {
                             let _guard = guard;
-                            handle_client(stream, &token_c, frame_interval, started_at, &stop_c);
+                            handle_client(
+                                stream,
+                                &token_c,
+                                frame_interval,
+                                started_at,
+                                &gop_c,
+                                &stop_c,
+                            );
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -149,8 +164,36 @@ impl ScreenStreamServer {
             snapshot_url,
             hls_url,
             stop,
+            latest_hw_gop,
+            hw_producer: None,
             handle: Some(handle),
         })
+    }
+
+    /// Starts the background Reverse-Venus VA-API/KMS hardware H.264 producer
+    /// if available on this host, returning a short human-readable backend label.
+    /// When Venus is unavailable (e.g. QEMU/non-Venus), returns `None` and HLS
+    /// seamlessly uses the pure-Rust H.264 software encoder.
+    pub fn enable_hls_hardware(&mut self) -> Option<String> {
+        if let Some(ref prod) = self.hw_producer {
+            return Some(prod.backend_summary.clone());
+        }
+        let prod = VenusHlsProducer::try_start(
+            Arc::clone(&self.latest_hw_gop),
+            Arc::clone(&self.stop),
+        )?;
+        let summary = prod.backend_summary.clone();
+        self.hw_producer = Some(prod);
+        Some(summary)
+    }
+
+    /// Returns `true` once the hardware Venus producer has published at least
+    /// one complete 1.0s H.264 GOP ready for instant HLS serving.
+    pub fn has_ready_hw_gop(&self) -> bool {
+        self.latest_hw_gop
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some())
     }
 
     pub fn shutdown(&mut self) {
@@ -159,6 +202,9 @@ impl ScreenStreamServer {
             &SocketAddrV4::new(self.local_ip, self.port).into(),
             Duration::from_millis(100),
         );
+        if let Some(mut prod) = self.hw_producer.take() {
+            prod.join();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -197,6 +243,7 @@ fn handle_client(
     expected_token: &str,
     frame_interval: Duration,
     started_at: Instant,
+    latest_hw_gop: &RwLock<Option<Arc<HlsGop>>>,
     stop: &AtomicBool,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -440,11 +487,19 @@ fn handle_client(
                     );
                     return;
                 };
-                let Ok(ts_bytes) = encode_screen_hls_segment(seg_seq) else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    return;
+                let hw_gop = latest_hw_gop.read().ok().and_then(|g| g.clone());
+                let (ts_bytes, backend_tag) = if let Some(ref gop) = hw_gop
+                    && let Some(ts) = mux_hls_gop_segment(gop, seg_seq)
+                {
+                    (ts, gop.backend.as_str())
+                } else {
+                    let Ok(ts) = encode_screen_hls_segment(seg_seq) else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    };
+                    (ts, "sw-h264")
                 };
                 let enc_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let hdr = format!(
@@ -467,7 +522,7 @@ fn handle_client(
                 let flush_ok = stream.flush().is_ok();
                 if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some() {
                     eprintln!(
-                        "[hls] {method} {other} ({}B, ka={keep_alive}, enc={enc_ms:.1}ms, total={:.1}ms, ok={})",
+                        "[hls] {method} {other} ({}B, {backend_tag}, ka={keep_alive}, enc={enc_ms:.1}ms, total={:.1}ms, ok={})",
                         ts_bytes.len(),
                         t0.elapsed().as_secs_f64() * 1000.0,
                         write_ok && flush_ok

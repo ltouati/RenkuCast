@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#include "screen_grab.h"
+
 #include <Application.h>
 #include <Bitmap.h>
 #include <InterfaceDefs.h>
@@ -16,6 +18,14 @@ namespace {
 std::mutex gCliAppMutex;
 BApplication* gCliApp = nullptr;
 
+// Reusable BBitmap capture buffer (modeled on HaikuRemoteDesktop's ScreenCapture.cpp):
+// avoids per-frame 20+ MB BBitmap / kernel area creation & teardown by reusing one
+// pre-allocated BBitmap with BScreen::ReadBitmap() whenever screen dimensions match.
+std::mutex gCaptureMutex;
+std::unique_ptr<BBitmap> gCachedBitmap;
+uint32_t gCachedW = 0;
+uint32_t gCachedH = 0;
+
 void ensure_haiku_app() noexcept {
     if (be_app != nullptr)
         return;
@@ -24,7 +34,141 @@ void ensure_haiku_app() noexcept {
         gCliApp = new (std::nothrow) BApplication("application/x-vnd.RenkuOS-Cast");
     }
 }
+
+// Caller must hold gCaptureMutex. Ensures gCachedBitmap matches the current
+// BScreen dimensions and reads the desktop into it via BScreen::ReadBitmap.
+int capture_into_cached_bitmap_locked(
+    bool include_cursor,
+    const uint8_t** out_bits,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    uint32_t* out_bpr
+) noexcept {
+    ensure_haiku_app();
+    BScreen screen(B_MAIN_SCREEN_ID);
+    if (!screen.IsValid())
+        return -2;
+
+    BRect frame = screen.Frame();
+    int32 iw = frame.IntegerWidth();
+    int32 ih = frame.IntegerHeight();
+    if (iw < 0 || ih < 0 || iw >= 16384 || ih >= 16384)
+        return -4;
+    uint32_t w = (uint32_t)iw + 1;
+    uint32_t h = (uint32_t)ih + 1;
+
+    if (!gCachedBitmap || gCachedW != w || gCachedH != h) {
+        gCachedBitmap.reset();
+        gCachedW = 0;
+        gCachedH = 0;
+        std::unique_ptr<BBitmap> fresh(
+            new (std::nothrow) BBitmap(BRect(0, 0, (float)(w - 1), (float)(h - 1)), B_RGB32)
+        );
+        if (!fresh || fresh->InitCheck() != B_OK)
+            return -5;
+        gCachedBitmap = std::move(fresh);
+        gCachedW = w;
+        gCachedH = h;
+    }
+
+    status_t st = screen.ReadBitmap(gCachedBitmap.get(), include_cursor);
+    if (st != B_OK) {
+        // Fallback to GetBitmap if ReadBitmap fails (e.g. unexpected color space).
+        BBitmap* raw_bmp = nullptr;
+        if (screen.GetBitmap(&raw_bmp, include_cursor) != B_OK || !raw_bmp)
+            return -3;
+        gCachedBitmap.reset(raw_bmp);
+        BRect b = gCachedBitmap->Bounds();
+        if (b.IntegerWidth() < 0 || b.IntegerHeight() < 0
+            || b.IntegerWidth() >= 16384 || b.IntegerHeight() >= 16384) {
+            gCachedBitmap.reset();
+            gCachedW = 0;
+            gCachedH = 0;
+            return -4;
+        }
+        gCachedW = (uint32_t)b.IntegerWidth() + 1;
+        gCachedH = (uint32_t)b.IntegerHeight() + 1;
+    }
+
+    color_space cs = gCachedBitmap->ColorSpace();
+    if (cs != B_RGB32 && cs != B_RGBA32)
+        return -4;
+
+    int32 bpr = gCachedBitmap->BytesPerRow();
+    int32 bits_len = gCachedBitmap->BitsLength();
+    const uint8_t* bits = static_cast<const uint8_t*>(gCachedBitmap->Bits());
+    if (!bits || bpr <= 0 || bits_len <= 0)
+        return -4;
+    if ((uint64_t)gCachedW * 4ULL > (uint64_t)bpr)
+        return -4;
+    if ((uint64_t)gCachedH * (uint64_t)bpr > (uint64_t)bits_len)
+        return -4;
+
+    *out_bits = bits;
+    *out_w = gCachedW;
+    *out_h = gCachedH;
+    *out_bpr = (uint32_t)bpr;
+    return 0;
+}
 } // namespace
+
+int renku_cast_query_screen_size(uint32_t* out_w, uint32_t* out_h) noexcept {
+    if (!out_w || !out_h)
+        return -1;
+    try {
+        ensure_haiku_app();
+        BScreen screen(B_MAIN_SCREEN_ID);
+        if (!screen.IsValid())
+            return -2;
+        BRect frame = screen.Frame();
+        int32 iw = frame.IntegerWidth();
+        int32 ih = frame.IntegerHeight();
+        if (iw < 0 || ih < 0 || iw >= 16384 || ih >= 16384)
+            return -4;
+        *out_w = (uint32_t)iw + 1;
+        *out_h = (uint32_t)ih + 1;
+        return 0;
+    } catch (...) {
+        return -6;
+    }
+}
+
+int renku_cast_capture_bgra32_into(
+    uint8_t* dst,
+    size_t dst_cap,
+    uint32_t expected_w,
+    uint32_t expected_h,
+    bool include_cursor
+) noexcept {
+    if (!dst || expected_w == 0 || expected_h == 0)
+        return -1;
+    try {
+        std::lock_guard<std::mutex> lock(gCaptureMutex);
+        const uint8_t* bits = nullptr;
+        uint32_t w = 0, h = 0, bpr = 0;
+        int rc = capture_into_cached_bitmap_locked(include_cursor, &bits, &w, &h, &bpr);
+        if (rc != 0)
+            return rc;
+        if (w != expected_w || h != expected_h)
+            return 1; // resolution changed
+
+        const size_t row_bytes = (size_t)w * 4U;
+        const size_t total_bytes = row_bytes * (size_t)h;
+        if (total_bytes > dst_cap)
+            return -5;
+
+        if ((size_t)bpr == row_bytes) {
+            memcpy(dst, bits, total_bytes);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                memcpy(dst + (size_t)y * row_bytes, bits + (size_t)y * (size_t)bpr, row_bytes);
+            }
+        }
+        return 0;
+    } catch (...) {
+        return -6;
+    }
+}
 
 extern "C" {
 
@@ -46,37 +190,14 @@ int renku_cast_grab_screen_rgb(
     memset(out, 0, sizeof(*out));
 
     try {
-        ensure_haiku_app();
-        BScreen screen(B_MAIN_SCREEN_ID);
-        if (!screen.IsValid())
-            return -2;
-
-        BBitmap* raw_bmp = nullptr;
-        if (screen.GetBitmap(&raw_bmp, include_cursor != 0) != B_OK || !raw_bmp)
-            return -3;
-        std::unique_ptr<BBitmap> bmp(raw_bmp);
-
-        color_space cs = bmp->ColorSpace();
-        if (cs != B_RGB32 && cs != B_RGBA32)
-            return -4;
-
-        BRect bounds = bmp->Bounds();
-        int32 iw = bounds.IntegerWidth();
-        int32 ih = bounds.IntegerHeight();
-        if (iw < 0 || ih < 0 || iw >= 16384 || ih >= 16384)
-            return -4;
-        uint32_t src_w = (uint32_t)iw + 1;
-        uint32_t src_h = (uint32_t)ih + 1;
-
-        int32 bpr = bmp->BytesPerRow();
-        int32 bits_len = bmp->BitsLength();
-        const uint8_t* bits = static_cast<const uint8_t*>(bmp->Bits());
-        if (!bits || bpr <= 0 || bits_len <= 0)
-            return -4;
-        if ((uint64_t)src_w * 4ULL > (uint64_t)bpr)
-            return -4;
-        if ((uint64_t)src_h * (uint64_t)bpr > (uint64_t)bits_len)
-            return -4;
+        std::lock_guard<std::mutex> lock(gCaptureMutex);
+        const uint8_t* bits = nullptr;
+        uint32_t src_w = 0, src_h = 0, bpr = 0;
+        int rc = capture_into_cached_bitmap_locked(
+            include_cursor != 0, &bits, &src_w, &src_h, &bpr
+        );
+        if (rc != 0)
+            return rc;
 
         // Preserve aspect ratio while fitting within max_w x max_h.
         uint32_t dst_w = src_w;

@@ -12,9 +12,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-/// Fixed 16:9 output dimensions (exact multiples of 16: 64×36 macroblocks).
+/// Fixed 16:9 software-fallback output dimensions (exact multiples of 16: 64×36 MBs).
 pub const HLS_WIDTH: u32 = 1024;
 pub const HLS_HEIGHT: u32 = 576;
 pub const HLS_SEGMENT_MS: u64 = 1000;
@@ -23,6 +26,14 @@ const HLS_FRAMES_PER_SEGMENT: u32 = 4; // 1 IDR + 3 P_SKIP (~18 B each) = exact 
 const HLS_PTS_PER_FRAME: u64 = 22_500; // 0.25s at 90 kHz clock
 const HLS_PTS_PER_SEGMENT: u64 = HLS_PTS_PER_FRAME * (HLS_FRAMES_PER_SEGMENT as u64);
 const TS_PACKET_LEN: usize = 188;
+
+/// Reverse-Venus VA-API/KMS hardware HLS encoder profile: 1024×640 max
+/// (exact 16:10 on Retina 2880×1800, exact 16:9 on 1920×1080), 8 real motion
+/// frames per 1.0s GOP (11,250 90 kHz ticks/frame exact) at 260 kbps (~33 KB/s).
+const VENUS_HLS_MAX_W: u32 = 1024;
+const VENUS_HLS_MAX_H: u32 = 640;
+const VENUS_HLS_FPS: u32 = 8;
+const VENUS_HLS_BITRATE_KBPS: u32 = 260;
 
 /// Adaptive QP ladder: start crisp (`QP=30`), step up only if a very busy
 /// wallpaper exceeds `TARGET_FRAME_MAX_BYTES` so every 1s segment stays
@@ -1220,15 +1231,23 @@ fn write_ts_packet(
     184
 }
 
+#[inline]
+fn starts_with_annexb_aud(au: &[u8]) -> bool {
+    (au.len() >= 5 && au[..4] == [0x00, 0x00, 0x00, 0x01] && (au[4] & 0x1F) == 9)
+        || (au.len() >= 4 && au[..3] == [0x00, 0x00, 0x01] && (au[3] & 0x1F) == 9)
+}
+
 /// Muxes one or more Annex-B H.264 access units into a valid MPEG-TS segment
 /// with PAT (PID `0x0000`), PMT (PID `0x1000`, H.264 stream `0x1B`), and PES
 /// video packets (PID `0x0100`) carrying 90 kHz PTS and PCR timestamps.
+/// Automatically prepends an Annex-B AUD NAL (`0x09`) when absent (required by
+/// `AppleCoreMedia` for hardware VA-API streams encoded with `aud=0`).
 pub fn mux_mpegts_segment(
     access_units: &[&[u8]],
     base_pts_90k: u64,
     frame_dur_90k: u64,
 ) -> Vec<u8> {
-    let total_payload: usize = access_units.iter().map(|au| au.len() + 14).sum();
+    let total_payload: usize = access_units.iter().map(|au| au.len() + 20).sum();
     let mut out = Vec::with_capacity(((total_payload / 184) + 8) * TS_PACKET_LEN);
 
     let pat_sec: [u8; 12] = [
@@ -1261,9 +1280,13 @@ pub fn mux_mpegts_segment(
             ((pts >> 7) & 0xFF) as u8,
             0x01 | (((pts & 0x7F) << 1) as u8),
         ];
-        let mut pes = Vec::with_capacity(14 + au.len());
+        let needs_aud = !starts_with_annexb_aud(au);
+        let mut pes = Vec::with_capacity(14 + au.len() + if needs_aud { 6 } else { 0 });
         pes.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05]);
         pes.extend_from_slice(&pts_bytes);
+        if needs_aud {
+            pes.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0]);
+        }
         pes.extend_from_slice(au);
 
         let mut off = 0usize;
@@ -1323,6 +1346,176 @@ pub fn encode_h264_adaptive_access_unit(
         }
     }
     Ok(au)
+}
+
+/// Complete 1.0s independent H.264 GOP (`[IDR, P1, P2, ...]`) produced by the
+/// Reverse-Venus VA-API/KMS hardware encoder thread and re-timestamped per HLS
+/// segment sequence number so PTS stays strictly monotonic across segments.
+#[derive(Debug, Clone)]
+pub struct HlsGop {
+    pub frames: Vec<Vec<u8>>,
+    pub backend: String,
+}
+
+/// Muxes a pre-encoded 1.0s `HlsGop` into a valid MPEG-TS segment with exact
+/// 90 kHz PTS spacing spanning `1.000s` for `seg_seq`.
+pub fn mux_hls_gop_segment(gop: &HlsGop, seg_seq: u64) -> Option<Vec<u8>> {
+    if gop.frames.is_empty() {
+        return None;
+    }
+    let refs: Vec<&[u8]> = gop.frames.iter().map(Vec::as_slice).collect();
+    let frame_dur = (HLS_PTS_PER_SEGMENT / (refs.len() as u64)).max(1);
+    let base_pts = seg_seq.saturating_add(1).saturating_mul(HLS_PTS_PER_SEGMENT);
+    Some(mux_mpegts_segment(&refs, base_pts, frame_dur))
+}
+
+/// Background hardware H.264 producer using Reverse-Venus VA-API (`vaapi-kms`
+/// zero-readback capture or `vaapi-shm` via reusable `BScreen::ReadBitmap`).
+/// Publishes completed 1.0s GOPs via an `Arc<RwLock<Option<Arc<HlsGop>>>>`
+/// (never holding any lock during capture, encoding, or network I/O).
+pub struct VenusHlsProducer {
+    pub backend_summary: String,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VenusHlsProducer {
+    pub fn try_start(
+        latest_gop: Arc<RwLock<Option<Arc<HlsGop>>>>,
+        stop: Arc<AtomicBool>,
+    ) -> Option<Self> {
+        let enc = renku_screen_grab::VenusH264Encoder::try_open(
+            VENUS_HLS_MAX_W,
+            VENUS_HLS_MAX_H,
+            VENUS_HLS_BITRATE_KBPS,
+            VENUS_HLS_FPS,
+        )?;
+        let info = enc.info().clone();
+        let backend_label = info.backend.clone();
+        let backend_summary = format!(
+            "{} ({}x{} @ {}fps {}kbps, driver='{}')",
+            info.backend,
+            info.width,
+            info.height,
+            VENUS_HLS_FPS,
+            VENUS_HLS_BITRATE_KBPS,
+            info.driver
+        );
+        if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some() {
+            eprintln!("[hls-venus] active: {backend_summary}");
+        }
+
+        let handle = thread::Builder::new()
+            .name("renku-hls-venus".into())
+            .spawn(move || {
+                run_venus_hls_loop(enc, backend_label, latest_gop, stop);
+            })
+            .ok()?;
+
+        Some(Self {
+            backend_summary,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn join(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_venus_hls_loop(
+    mut enc: renku_screen_grab::VenusH264Encoder,
+    mut backend_label: String,
+    latest_gop: Arc<RwLock<Option<Arc<HlsGop>>>>,
+    stop: Arc<AtomicBool>,
+) {
+    use renku_screen_grab::{VenusEncodeOutcome, VenusH264Encoder};
+
+    let frame_period = Duration::from_millis(HLS_SEGMENT_MS / u64::from(VENUS_HLS_FPS));
+    let mut frame_idx: i64 = 0;
+    let mut consecutive_errs: u32 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(VENUS_HLS_FPS as usize);
+        let mut need_reopen = false;
+
+        for slot in 0..VENUS_HLS_FPS {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let tick = Instant::now();
+            let pts_us = frame_idx.saturating_mul(1_000_000 / i64::from(VENUS_HLS_FPS));
+            frame_idx = frame_idx.wrapping_add(1);
+            let force_idr = slot == 0;
+
+            match enc.encode_frame(pts_us, force_idr) {
+                Ok(VenusEncodeOutcome::Packet(pkt)) => {
+                    consecutive_errs = 0;
+                    if slot == 0 && !pkt.is_keyframe {
+                        break;
+                    }
+                    gop_frames.push(pkt.annexb);
+                }
+                Ok(VenusEncodeOutcome::NeedMore) => {}
+                Ok(VenusEncodeOutcome::ResizeRequired) => {
+                    need_reopen = true;
+                    break;
+                }
+                Err(e) => {
+                    consecutive_errs += 1;
+                    if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some() {
+                        eprintln!("[hls-venus] encode error ({consecutive_errs}): {e}");
+                    }
+                    need_reopen = true;
+                    break;
+                }
+            }
+
+            while tick.elapsed() < frame_period && !stop.load(Ordering::Acquire) {
+                let rem = frame_period.saturating_sub(tick.elapsed());
+                thread::sleep(rem.min(Duration::from_millis(25)));
+            }
+        }
+
+        if need_reopen {
+            if consecutive_errs >= 3 {
+                if let Ok(mut guard) = latest_gop.write() {
+                    *guard = None;
+                }
+                return;
+            }
+            drop(enc);
+            match VenusH264Encoder::try_open(
+                VENUS_HLS_MAX_W,
+                VENUS_HLS_MAX_H,
+                VENUS_HLS_BITRATE_KBPS,
+                VENUS_HLS_FPS,
+            ) {
+                Some(fresh) => {
+                    backend_label = fresh.info().backend.clone();
+                    enc = fresh;
+                    continue;
+                }
+                None => {
+                    if let Ok(mut guard) = latest_gop.write() {
+                        *guard = None;
+                    }
+                    return;
+                }
+            }
+        }
+
+        if !gop_frames.is_empty() {
+            let published = Arc::new(HlsGop {
+                frames: gop_frames,
+                backend: backend_label.clone(),
+            });
+            if let Ok(mut guard) = latest_gop.write() {
+                *guard = Some(published);
+            }
+        }
+    }
 }
 
 /// Captures the live screen and encodes a single 1.0s compressed H.264 MPEG-TS
@@ -1554,5 +1747,31 @@ mod tests {
             y_mae < 6.0 && cb_mae < 4.0 && cr_mae < 4.0,
             "decoded YUV drifted too far from source: y_mae={y_mae:.2}, cb_mae={cb_mae:.2}, cr_mae={cr_mae:.2}"
         );
+    }
+
+    #[test]
+    fn mux_mpegts_prepends_aud_when_missing_for_vaapi_streams() {
+        let (y, cb, cr) = rgb_to_letterboxed_yuv420(&vec![96u8; 64 * 64 * 3], 64, 64, 64, 64);
+        let yuv = Yuv420Frame {
+            width: 64,
+            height: 64,
+            y: &y,
+            cb: &cb,
+            cr: &cr,
+        };
+        let full_au = encode_h264_i16x16_access_unit(yuv, 2, 30, 8).unwrap();
+        assert!(starts_with_annexb_aud(&full_au));
+        // Strip the leading 6-byte AUD (00 00 00 01 09 F0) to simulate VA-API aud=0 output.
+        let no_aud = full_au[6..].to_vec();
+        assert!(!starts_with_annexb_aud(&no_aud));
+
+        let gop = HlsGop {
+            frames: vec![no_aud, encode_h264_pskip_access_unit(64, 64, 1)[6..].to_vec()],
+            backend: "vaapi-kms".into(),
+        };
+        let ts = mux_hls_gop_segment(&gop, 5).expect("muxed TS");
+        assert_eq!(ts.len() % TS_PACKET_LEN, 0);
+        // Prepended AUD NAL must appear in the MPEG-TS stream.
+        assert!(ts.windows(6).any(|w| w == [0x00, 0x00, 0x00, 0x01, 0x09, 0xF0]));
     }
 }
