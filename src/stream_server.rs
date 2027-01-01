@@ -9,6 +9,7 @@
 
 use crate::airplay::constant_time_eq;
 use crate::hap::csprng_bytes;
+use crate::hls_h264::{build_live_hls_playlist, encode_screen_hls_segment};
 use crate::receiver::is_lan_ipv4;
 use jpeg_encoder::{ColorType, Encoder};
 use std::io::{Read, Write};
@@ -22,7 +23,7 @@ const MAX_HEADER_BYTES: usize = 4096;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 const QUICK_ERROR_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
-const MAX_CONCURRENT_CLIENTS: usize = 4;
+const MAX_CONCURRENT_CLIENTS: usize = 8;
 const STREAM_MAX_WIDTH: u32 = 1280;
 const STREAM_MAX_HEIGHT: u32 = 720;
 const STREAM_JPEG_QUALITY: u8 = 75;
@@ -64,6 +65,7 @@ pub struct ScreenStreamServer {
     pub port: u16,
     pub mjpeg_url: String,
     pub snapshot_url: String,
+    pub hls_url: String,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -91,6 +93,8 @@ impl ScreenStreamServer {
 
         let mjpeg_url = format!("http://{local_ip}:{port}/{token}/screen.mjpg");
         let snapshot_url = format!("http://{local_ip}:{port}/{token}/screen.jpg");
+        let hls_url = format!("http://{local_ip}:{port}/{token}/stream.m3u8");
+        let started_at = Instant::now();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -125,7 +129,7 @@ impl ScreenStreamServer {
                         let stop_c = Arc::clone(&stop_bg);
                         thread::spawn(move || {
                             let _guard = guard;
-                            handle_client(stream, &token_c, frame_interval, &stop_c);
+                            handle_client(stream, &token_c, frame_interval, started_at, &stop_c);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -141,6 +145,7 @@ impl ScreenStreamServer {
             port,
             mjpeg_url,
             snapshot_url,
+            hls_url,
             stop,
             handle: Some(handle),
         })
@@ -189,6 +194,7 @@ fn handle_client(
     mut stream: TcpStream,
     expected_token: &str,
     frame_interval: Duration,
+    started_at: Instant,
     stop: &AtomicBool,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -349,6 +355,60 @@ fn handle_client(
                 }
             }
         }
+        "stream.m3u8" => {
+            let playlist = build_live_hls_playlist(started_at);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/vnd.apple.mpegurl\r\n\
+                 Content-Length: {}\r\n\
+                 Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Connection: close\r\n\r\n",
+                playlist.len()
+            );
+            if stream.write_all(hdr.as_bytes()).is_err() {
+                return;
+            }
+            if method == "GET" {
+                let _ = stream.write_all(playlist.as_bytes());
+            }
+            let _ = stream.flush();
+        }
+        other
+            if other.starts_with("seg-")
+                && other.ends_with(".ts")
+                && other.len() <= 27 =>
+        {
+            let num_str = &other[4..other.len() - 3];
+            let Ok(seg_seq) = num_str.parse::<u64>() else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            };
+            let Ok(ts_bytes) = encode_screen_hls_segment(seg_seq) else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: video/mp2t\r\n\
+                 Content-Length: {}\r\n\
+                 Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Connection: close\r\n\r\n",
+                ts_bytes.len()
+            );
+            if stream.write_all(hdr.as_bytes()).is_err() {
+                return;
+            }
+            if method == "GET" {
+                let _ = stream.write_all(&ts_bytes);
+            }
+            let _ = stream.flush();
+        }
         _ => {
             let _ = stream.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -454,6 +514,42 @@ mod tests {
                 "head={head}"
             );
             assert!(head.contains("--renkuframe\r\n"), "head={head}");
+        }
+
+        // 4. Valid token HLS playlist + MPEG-TS segment -> 200 OK + #EXTM3U + 188B TS packets
+        let hls_path = srv
+            .hls_url
+            .split_once(&format!(":{}", srv.port))
+            .unwrap()
+            .1
+            .to_string();
+        {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, srv.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!("GET {hls_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            let _ = s.read_to_string(&mut raw);
+            assert!(raw.starts_with("HTTP/1.1 200 OK"), "raw={raw}");
+            assert!(raw.contains("application/vnd.apple.mpegurl"));
+            assert!(raw.contains("#EXTM3U"));
+            assert!(raw.contains("seg-1.ts"));
+        }
+        let seg_path = hls_path.replace("stream.m3u8", "seg-1.ts");
+        {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, srv.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!("GET {seg_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            let _ = s.read_to_end(&mut raw);
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = String::from_utf8_lossy(&raw[..split]);
+            let body = &raw[split + 4..];
+            assert!(hdr.starts_with("HTTP/1.1 200 OK"), "hdr={hdr}");
+            assert!(hdr.contains("Content-Type: video/mp2t"));
+            assert!(!body.is_empty() && body.len().is_multiple_of(188));
+            assert_eq!(body[0], 0x47);
         }
 
         srv.shutdown();

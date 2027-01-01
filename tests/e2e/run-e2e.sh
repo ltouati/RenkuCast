@@ -54,16 +54,29 @@ case_airplay_transient_and_pin_pairing() {
   curl -fsS -X POST -H "Content-Type: application/json" \
     -d '{"backoff_secs":0}' "$AP_URL/_mock/config" >/dev/null
 
+  # Verify tvOS 27 AirPlay 2 VideoV2 HLS path when PUT /photo returns 501
+  curl -fsS -X POST -H "Content-Type: application/json" \
+    -d '{"photo_not_implemented":true}' "$AP_URL/_mock/config" >/dev/null
+  AP2_OUT="$(/boot/system/apps/Cast --cast-airplay2 "10.0.2.2:${AP_PORT}" 4242)"
+  echo "$AP2_OUT" | grep -q "AirPlay 2 VideoV2 HLS (SETUP type 130 + EventChannel + /command + feedback + TEARDOWN) succeeded"
+  curl -fsS -X POST -H "Content-Type: application/json" \
+    -d '{"photo_not_implemented":false}' "$AP_URL/_mock/config" >/dev/null
+
   AP_REP="$(curl -fsS "$AP_URL/_mock/report")"
-  echo "$AP_REP" | grep -q '"pair_pin_starts": 3'
+  echo "$AP_REP" | grep -q '"pair_pin_starts": 4'
   echo "$AP_REP" | grep -q '"RenkuOS"'
-  echo "$AP_REP" | grep -q '"pair_setup_successes": 2'
-  echo "$AP_REP" | grep -q '"pair_setup_m5_successes": 1'
-  echo "$AP_REP" | grep -q '"pair_verify_successes": 2'
+  echo "$AP_REP" | grep -q '"pair_setup_successes": 3'
+  echo "$AP_REP" | grep -q '"pair_setup_m5_successes": 2'
+  echo "$AP_REP" | grep -q '"pair_verify_successes": 3'
+  echo "$AP_REP" | grep -q '"airplay2_stream_setups": 1'
+  echo "$AP_REP" | grep -q '"event_channel_connections": 1'
+  echo "$AP_REP" | grep -q '"insertPlayQueueItem"'
+  echo "$AP_REP" | grep -q '"setRate"'
+  echo "$AP_REP" | grep -q 'stream.m3u8'
   echo "$AP_REP" | grep -q '"pair_setup_failures": 1'
   echo "$AP_REP" | grep -q '"photos_received": 1'
-  echo "$AP_REP" | grep -q '"play_requests": 1'
-  echo "$AP_REP" | grep -q '"stop_requests": 1'
+  echo "$AP_REP" | grep -q '"play_requests": 2'
+  echo "$AP_REP" | grep -q '"stop_requests": 2'
 }
 
 case_castv2_tls_and_mirroring() {

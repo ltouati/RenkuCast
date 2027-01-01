@@ -19,13 +19,17 @@ use crate::hap::{
 };
 use crate::receiver::is_lan_ipv4;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const PENDING_HAP_TTL: Duration = Duration::from_secs(90);
 const MAX_RTSP_RESP_BYTES: usize = 64 * 1024;
+const AIRPLAY2_UA: &str = "AirPlay/870.14.1";
 pub const DEFAULT_CLIENT_NAME: &str = "RenkuOS";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,11 +49,46 @@ pub struct AirPlayClient {
     stream: TcpStream,
     cseq: u32,
     cipher: Option<HapCipher>,
+    pair_verify_secret: Option<[u8; 32]>,
     read_buf: Vec<u8>,
     session_id: String,
     photo_seq: u32,
     pub peer_ip: Ipv4Addr,
     pub peer_port: u16,
+}
+
+/// Active AirPlay 2 VideoV2 (`type: 130` + `POST /command`) streaming session
+/// holding the UDP NTP timing socket and encrypted `EventChannel` responder.
+pub struct AirPlay2VideoSession {
+    rtsp_uri: String,
+    session_uuid: String,
+    dacp_id: String,
+    active_remote: String,
+    stream_id: u64,
+    item_uuid: String,
+    _timing_sock: UdpSocket,
+    event_stop: Arc<AtomicBool>,
+    event_ended: Arc<AtomicBool>,
+    event_thread: Option<JoinHandle<()>>,
+}
+
+impl AirPlay2VideoSession {
+    pub fn is_ended(&self) -> bool {
+        self.event_ended.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.event_stop.store(true, Ordering::Release);
+        if let Some(h) = self.event_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AirPlay2VideoSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn generate_uuid_v4() -> String {
@@ -254,6 +293,7 @@ impl AirPlayClient {
             stream: connect_tcp(ip, port)?,
             cseq: 0,
             cipher: None,
+            pair_verify_secret: None,
             read_buf: Vec::with_capacity(1024),
             session_id: generate_uuid_v4(),
             photo_seq: 0,
@@ -323,6 +363,7 @@ impl AirPlayClient {
             stream: connect_tcp(ip, port)?,
             cseq: 0,
             cipher: None,
+            pair_verify_secret: None,
             read_buf: Vec::with_capacity(1024),
             session_id: generate_uuid_v4(),
             photo_seq: 0,
@@ -362,6 +403,7 @@ impl AirPlayClient {
         }
 
         client.cipher = Some(HapCipher::from_pair_verify_secret(&shared_secret)?);
+        client.pair_verify_secret = Some(shared_secret);
         Ok(client)
     }
 
@@ -381,6 +423,7 @@ impl AirPlayClient {
             stream: connect_tcp(ip, port)?,
             cseq: 0,
             cipher: None,
+            pair_verify_secret: None,
             read_buf: Vec::with_capacity(1024),
             session_id: generate_uuid_v4(),
             photo_seq: 0,
@@ -468,6 +511,324 @@ impl AirPlayClient {
 
     pub fn is_encrypted(&self) -> bool {
         self.cipher.is_some()
+    }
+
+    pub fn has_pair_verify_secret(&self) -> bool {
+        self.pair_verify_secret.is_some()
+    }
+
+    /// Starts an AirPlay 2 VideoV2 (`type: 130` + `POST /command`) streaming
+    /// session for `url` (e.g. our live HLS `.m3u8` URL), required by modern
+    /// tvOS 18–27 Apple TVs where `PUT /photo` returns `501 Not Implemented`
+    /// and legacy `POST /play` is rejected with `400 Bad Request`.
+    pub fn start_airplay2_video_url(
+        &mut self,
+        local_ip: Ipv4Addr,
+        url: &str,
+    ) -> Result<AirPlay2VideoSession, String> {
+        let _ = RtspRequest::build_play_request(url, 0.0)?;
+        let shared_secret = self
+            .pair_verify_secret
+            .ok_or("AirPlay 2 VideoV2 requires a Pair-Verify session")?;
+        let timing_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|e| format!("AirPlay 2 timing UDP bind failed: {e}"))?;
+        let timing_port = timing_sock
+            .local_addr()
+            .map_err(|e| format!("timing local_addr failed: {e}"))?
+            .port();
+
+        let rnd: [u8; 16] = csprng_bytes()?;
+        let rtsp_sid = u32::from_be_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]);
+        let active_remote = u32::from_be_bytes([rnd[4], rnd[5], rnd[6], rnd[7]]).to_string();
+        let dacp_id = format!(
+            "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            rnd[8], rnd[9], rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]
+        );
+        let session_uuid = generate_uuid_v4().to_ascii_uppercase();
+        let corr_uuid = generate_uuid_v4().to_ascii_uppercase();
+        let rtsp_uri = format!("rtsp://{local_ip}/{rtsp_sid}");
+        let [a, b, c, d] = local_ip.octets();
+        let mac_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+
+        let mut setup1_dict = plist::Dictionary::new();
+        setup1_dict.insert("deviceID".into(), plist::Value::String(mac_id.clone()));
+        setup1_dict.insert(
+            "sessionUUID".into(),
+            plist::Value::String(session_uuid.clone()),
+        );
+        setup1_dict.insert(
+            "sessionCorrelationUUID".into(),
+            plist::Value::String(corr_uuid),
+        );
+        setup1_dict.insert(
+            "timingPort".into(),
+            plist::Value::Integer(u64::from(timing_port).into()),
+        );
+        setup1_dict.insert("timingProtocol".into(), plist::Value::String("NTP".into()));
+        setup1_dict.insert("isMultiSelectAirPlay".into(), plist::Value::Boolean(true));
+        setup1_dict.insert(
+            "groupContainsGroupLeader".into(),
+            plist::Value::Boolean(false),
+        );
+        setup1_dict.insert("macAddress".into(), plist::Value::String(mac_id.clone()));
+        setup1_dict.insert("model".into(), plist::Value::String("iPhone14,3".into()));
+        setup1_dict.insert(
+            "name".into(),
+            plist::Value::String(DEFAULT_CLIENT_NAME.into()),
+        );
+        setup1_dict.insert(
+            "osBuildVersion".into(),
+            plist::Value::String("20F66".into()),
+        );
+        setup1_dict.insert("osName".into(), plist::Value::String("iPhone OS".into()));
+        setup1_dict.insert("osVersion".into(), plist::Value::String("16.5".into()));
+        setup1_dict.insert("senderSupportsRelay".into(), plist::Value::Boolean(false));
+        setup1_dict.insert(
+            "sourceVersion".into(),
+            plist::Value::String("690.7.1".into()),
+        );
+        setup1_dict.insert(
+            "statsCollectionEnabled".into(),
+            plist::Value::Boolean(false),
+        );
+        let setup1_body = encode_bplist(&plist::Value::Dictionary(setup1_dict))?;
+
+        let rtsp_hdrs = [
+            ("User-Agent", AIRPLAY2_UA),
+            ("DACP-ID", dacp_id.as_str()),
+            ("Active-Remote", active_remote.as_str()),
+            ("Client-Instance", dacp_id.as_str()),
+            ("Content-Type", "application/x-apple-binary-plist"),
+            ("X-Apple-ProtocolVersion", "1"),
+        ];
+        let s1_resp = self.send_rtsp("SETUP", &rtsp_uri, &rtsp_hdrs, &setup1_body)?;
+        if s1_resp.status_code != 200 {
+            return Err(format!("AirPlay 2 SETUP #1 failed: {}", s1_resp.status_line));
+        }
+        let s1_plist = plist::from_bytes::<plist::Value>(&s1_resp.body)
+            .map_err(|e| format!("AirPlay 2 SETUP #1 plist parse failed: {e}"))?;
+        let event_port = s1_plist
+            .as_dictionary()
+            .and_then(|d| d.get("eventPort"))
+            .and_then(|v| v.as_unsigned_integer())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .ok_or("AirPlay 2 SETUP #1 missing valid eventPort")?;
+
+        // Open encrypted EventChannel (retry briefly in case receiver binds asynchronously)
+        let mut ev_stream = None;
+        let mut last_ev_err = String::new();
+        for attempt in 0..4 {
+            match connect_tcp(self.peer_ip, event_port) {
+                Ok(s) => {
+                    ev_stream = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_ev_err = e;
+                    if attempt < 3 {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        let ev_stream =
+            ev_stream.ok_or_else(|| format!("AirPlay 2 EventChannel connect failed: {last_ev_err}"))?;
+        let ev_cipher = HapCipher::from_events_secret(&shared_secret)?;
+        let event_stop = Arc::new(AtomicBool::new(false));
+        let event_ended = Arc::new(AtomicBool::new(false));
+        let ev_stop_bg = Arc::clone(&event_stop);
+        let ev_ended_bg = Arc::clone(&event_ended);
+        let event_thread = thread::spawn(move || {
+            run_event_channel_loop(ev_stream, ev_cipher, &ev_stop_bg, &ev_ended_bg);
+        });
+
+        let base_rtsp_hdrs = [
+            ("User-Agent", AIRPLAY2_UA),
+            ("DACP-ID", dacp_id.as_str()),
+            ("Active-Remote", active_remote.as_str()),
+            ("Client-Instance", dacp_id.as_str()),
+        ];
+        let _ = self.send_rtsp("GET", "/info", &base_rtsp_hdrs, &[]);
+        let _ = self.send_rtsp("RECORD", &rtsp_uri, &base_rtsp_hdrs, &[]);
+
+        // SETUP #2: URL Video stream (type: 130)
+        let mut stream_dict = plist::Dictionary::new();
+        stream_dict.insert(
+            "clientUUID".into(),
+            plist::Value::String(generate_uuid_v4().to_ascii_uppercase()),
+        );
+        stream_dict.insert(
+            "clientTypeUUID".into(),
+            plist::Value::String("A6B27562-B43A-4F2D-B75F-82391E250194".into()),
+        );
+        stream_dict.insert(
+            "channelID".into(),
+            plist::Value::String(format!("{mac_id}-RCS-1")),
+        );
+        stream_dict.insert("controlType".into(), plist::Value::Integer(1.into()));
+        stream_dict.insert("type".into(), plist::Value::Integer(130.into()));
+        let mut setup2_dict = plist::Dictionary::new();
+        setup2_dict.insert(
+            "streams".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(stream_dict)]),
+        );
+        let setup2_body = encode_bplist(&plist::Value::Dictionary(setup2_dict))?;
+        let s2_resp = self.send_rtsp("SETUP", &rtsp_uri, &rtsp_hdrs, &setup2_body)?;
+        if s2_resp.status_code != 200 {
+            event_stop.store(true, Ordering::Release);
+            let _ = event_thread.join();
+            return Err(format!(
+                "AirPlay 2 SETUP #2 (type 130) failed: {}",
+                s2_resp.status_line
+            ));
+        }
+        let stream_id = plist::from_bytes::<plist::Value>(&s2_resp.body)
+            .ok()
+            .and_then(|v| {
+                v.as_dictionary()?
+                    .get("streams")?
+                    .as_array()?
+                    .first()?
+                    .as_dictionary()?
+                    .get("streamID")?
+                    .as_unsigned_integer()
+            })
+            .unwrap_or(1);
+
+        let item_uuid = generate_uuid_v4().to_ascii_uppercase();
+        let mut session = AirPlay2VideoSession {
+            rtsp_uri,
+            session_uuid,
+            dacp_id,
+            active_remote,
+            stream_id,
+            item_uuid: item_uuid.clone(),
+            _timing_sock: timing_sock,
+            event_stop,
+            event_ended,
+            event_thread: Some(event_thread),
+        };
+
+        // insertPlayQueueItem -> setProperty -> setRate(1.0)
+        let mut item_dict = plist::Dictionary::new();
+        item_dict.insert("uuid".into(), plist::Value::String(item_uuid.clone()));
+        item_dict.insert("mediaType".into(), plist::Value::String("file".into()));
+        item_dict.insert(
+            "Content-Location".into(),
+            plist::Value::String(url.to_string()),
+        );
+        let mut insert_cmd = plist::Dictionary::new();
+        insert_cmd.insert(
+            "type".into(),
+            plist::Value::String("insertPlayQueueItem".into()),
+        );
+        insert_cmd.insert("item".into(), plist::Value::Dictionary(item_dict));
+        let r_ins = self.send_airplay2_command(&session, &plist::Value::Dictionary(insert_cmd))?;
+        if r_ins.status_code >= 400 {
+            session.shutdown();
+            return Err(format!(
+                "AirPlay 2 insertPlayQueueItem failed: {}",
+                r_ins.status_line
+            ));
+        }
+
+        let mut item_ref = plist::Dictionary::new();
+        item_ref.insert("uuid".into(), plist::Value::String(item_uuid));
+        let mut prop1 = plist::Dictionary::new();
+        prop1.insert("type".into(), plist::Value::String("setProperty".into()));
+        prop1.insert("value".into(), plist::Value::Boolean(true));
+        prop1.insert(
+            "property".into(),
+            plist::Value::String("isInterestedInDateRange".into()),
+        );
+        prop1.insert("item".into(), plist::Value::Dictionary(item_ref));
+        let _ = self.send_airplay2_command(&session, &plist::Value::Dictionary(prop1));
+
+        let mut prop2 = plist::Dictionary::new();
+        prop2.insert("type".into(), plist::Value::String("setProperty".into()));
+        prop2.insert("value".into(), plist::Value::Integer(1.into()));
+        prop2.insert(
+            "property".into(),
+            plist::Value::String("actionAtItemEnd".into()),
+        );
+        let _ = self.send_airplay2_command(&session, &plist::Value::Dictionary(prop2));
+
+        let mut rate_cmd = plist::Dictionary::new();
+        rate_cmd.insert("type".into(), plist::Value::String("setRate".into()));
+        rate_cmd.insert("rate".into(), plist::Value::Real(1.0));
+        let r_rate = self.send_airplay2_command(&session, &plist::Value::Dictionary(rate_cmd))?;
+        if r_rate.status_code >= 400 {
+            session.shutdown();
+            return Err(format!("AirPlay 2 setRate failed: {}", r_rate.status_line));
+        }
+
+        Ok(session)
+    }
+
+    fn send_airplay2_command(
+        &mut self,
+        session: &AirPlay2VideoSession,
+        cmd: &plist::Value,
+    ) -> Result<RtspResponse, String> {
+        let inner = encode_bplist(cmd)?;
+        let mut params = plist::Dictionary::new();
+        params.insert("data".into(), plist::Value::Data(inner));
+        let mut outer = plist::Dictionary::new();
+        outer.insert("params".into(), plist::Value::Dictionary(params));
+        let body = encode_bplist(&plist::Value::Dictionary(outer))?;
+        let stream_id_str = session.stream_id.to_string();
+        self.send_http(
+            "POST",
+            "/command",
+            &[
+                ("User-Agent", AIRPLAY2_UA),
+                ("Content-Type", "application/x-apple-binary-plist"),
+                ("X-Apple-ProtocolVersion", "1"),
+                ("X-Apple-Session-ID", session.session_uuid.as_str()),
+                ("X-Apple-StreamID", stream_id_str.as_str()),
+                ("CSeq", "1"),
+            ],
+            &body,
+        )
+    }
+
+    pub fn send_feedback(&mut self, session: &AirPlay2VideoSession) -> Result<RtspResponse, String> {
+        self.send_rtsp(
+            "POST",
+            "/feedback",
+            &[
+                ("User-Agent", AIRPLAY2_UA),
+                ("DACP-ID", session.dacp_id.as_str()),
+                ("Active-Remote", session.active_remote.as_str()),
+                ("Client-Instance", session.dacp_id.as_str()),
+            ],
+            &[],
+        )
+    }
+
+    pub fn stop_airplay2_video(&mut self, mut session: AirPlay2VideoSession) {
+        let mut item_ref = plist::Dictionary::new();
+        item_ref.insert("uuid".into(), plist::Value::String(session.item_uuid.clone()));
+        let mut rem_cmd = plist::Dictionary::new();
+        rem_cmd.insert(
+            "type".into(),
+            plist::Value::String("removePlayQueueItem".into()),
+        );
+        rem_cmd.insert("item".into(), plist::Value::Dictionary(item_ref));
+        let _ = self.send_airplay2_command(&session, &plist::Value::Dictionary(rem_cmd));
+        let _ = self.send_rtsp(
+            "TEARDOWN",
+            &session.rtsp_uri,
+            &[
+                ("User-Agent", AIRPLAY2_UA),
+                ("DACP-ID", session.dacp_id.as_str()),
+                ("Active-Remote", session.active_remote.as_str()),
+                ("Client-Instance", session.dacp_id.as_str()),
+            ],
+            &[],
+        );
+        session.shutdown();
     }
 
     pub fn send_options(&mut self) -> Result<RtspResponse, String> {
@@ -598,6 +959,142 @@ impl AirPlayClient {
             .map_err(|e| format!("{protocol} write failed: {e}"))?;
         read_rtsp_response(&mut self.stream, &mut self.read_buf)
     }
+}
+
+fn encode_bplist(val: &plist::Value) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(256);
+    val.to_writer_binary(&mut out)
+        .map_err(|e| format!("binary plist encode failed: {e}"))?;
+    Ok(out)
+}
+
+fn run_event_channel_loop(
+    mut stream: TcpStream,
+    mut cipher: HapCipher,
+    stop: &AtomicBool,
+    ended: &AtomicBool,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut plain: Vec<u8> = Vec::with_capacity(2048);
+    let mut enc_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+
+    while !stop.load(Ordering::Acquire) {
+        while let Some(hdr_end) = plain.windows(4).position(|w| w == b"\r\n\r\n") {
+            let Ok(hdr_str) = std::str::from_utf8(&plain[..hdr_end]) else {
+                return;
+            };
+            let first_line = hdr_str.lines().next().unwrap_or("");
+            let proto = first_line
+                .split_whitespace()
+                .nth(2)
+                .filter(|p| p.starts_with("RTSP/") || p.starts_with("HTTP/"))
+                .unwrap_or("RTSP/1.0")
+                .to_string();
+            let mut content_len = 0usize;
+            let mut cseq: Option<String> = None;
+            for line in hdr_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("Content-Length") {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("CSeq") {
+                        cseq = Some(v.trim().to_string());
+                    }
+                }
+            }
+            let total = hdr_end.saturating_add(4).saturating_add(content_len);
+            if total > MAX_RTSP_RESP_BYTES {
+                return;
+            }
+            if plain.len() < total {
+                break;
+            }
+            let body = plain[hdr_end + 4..total].to_vec();
+            plain.drain(..total);
+
+            if event_body_signals_stopped(&body) {
+                ended.store(true, Ordering::Release);
+            }
+
+            let mut resp = format!("{proto} 200 OK\r\n");
+            if let Some(cs) = cseq {
+                resp.push_str(&format!("CSeq: {cs}\r\n"));
+            }
+            resp.push_str("Audio-Latency: 0\r\nContent-Length: 0\r\n\r\n");
+            let Ok(wire) = cipher.encrypt_blocks(resp.as_bytes()) else {
+                return;
+            };
+            if stream.write_all(&wire).is_err() {
+                return;
+            }
+        }
+
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                ended.store(true, Ordering::Release);
+                return;
+            }
+            Ok(n) => {
+                enc_buf.extend_from_slice(&tmp[..n]);
+                while enc_buf.len() >= 2 {
+                    let blen = u16::from_le_bytes([enc_buf[0], enc_buf[1]]) as usize;
+                    if blen == 0 || blen > crate::hap::HAP_BLOCK_MAX {
+                        return;
+                    }
+                    let frame_len = 2 + blen + 16;
+                    if enc_buf.len() < frame_len {
+                        break;
+                    }
+                    let frame: Vec<u8> = enc_buf.drain(..frame_len).collect();
+                    let Ok(pt) = cipher.decrypt_blocks(&frame) else {
+                        return;
+                    };
+                    if plain.len().saturating_add(pt.len()) > MAX_RTSP_RESP_BYTES {
+                        return;
+                    }
+                    plain.extend_from_slice(&pt);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                ended.store(true, Ordering::Release);
+                return;
+            }
+        }
+    }
+}
+
+fn event_body_signals_stopped(body: &[u8]) -> bool {
+    let Ok(outer) = plist::from_bytes::<plist::Value>(body) else {
+        return false;
+    };
+    let Some(inner_bytes) = outer
+        .as_dictionary()
+        .and_then(|d| d.get("params"))
+        .and_then(|v| v.as_dictionary())
+        .and_then(|d| d.get("data"))
+        .and_then(|v| v.as_data())
+    else {
+        return false;
+    };
+    let Ok(inner) = plist::from_bytes::<plist::Value>(inner_bytes) else {
+        return false;
+    };
+    let Some(dict) = inner.as_dictionary() else {
+        return false;
+    };
+    dict.get("type").and_then(|v| v.as_string()) == Some("playbackState")
+        && dict.get("name").and_then(|v| v.as_string()) == Some("stopped")
 }
 
 fn format_hap_tlv_error(stage: &str, tlv: &[(u8, Vec<u8>)]) -> Option<String> {
@@ -1013,6 +1510,7 @@ mod tests {
                 stream,
                 cseq: 1,
                 cipher: None,
+                pair_verify_secret: None,
                 read_buf: Vec::new(),
                 session_id: "test".into(),
                 photo_seq: 0,
@@ -1026,5 +1524,30 @@ mod tests {
         };
         let err = pending.finish_with_pin("1234").err().unwrap();
         assert!(err.contains("expired"));
+    }
+
+    #[test]
+    fn detects_airplay2_event_channel_stopped_state() {
+        let mut inner = plist::Dictionary::new();
+        inner.insert("type".into(), plist::Value::String("playbackState".into()));
+        inner.insert("name".into(), plist::Value::String("stopped".into()));
+        let inner_bytes = encode_bplist(&plist::Value::Dictionary(inner)).unwrap();
+        let mut params = plist::Dictionary::new();
+        params.insert("data".into(), plist::Value::Data(inner_bytes));
+        let mut outer = plist::Dictionary::new();
+        outer.insert("params".into(), plist::Value::Dictionary(params));
+        let stopped_body = encode_bplist(&plist::Value::Dictionary(outer)).unwrap();
+        assert!(event_body_signals_stopped(&stopped_body));
+
+        let mut playing = plist::Dictionary::new();
+        playing.insert("type".into(), plist::Value::String("playbackState".into()));
+        playing.insert("name".into(), plist::Value::String("playing".into()));
+        let playing_bytes = encode_bplist(&plist::Value::Dictionary(playing)).unwrap();
+        let mut params2 = plist::Dictionary::new();
+        params2.insert("data".into(), plist::Value::Data(playing_bytes));
+        let mut outer2 = plist::Dictionary::new();
+        outer2.insert("params".into(), plist::Value::Dictionary(params2));
+        let playing_body = encode_bplist(&plist::Value::Dictionary(outer2)).unwrap();
+        assert!(!event_body_signals_stopped(&playing_body));
     }
 }

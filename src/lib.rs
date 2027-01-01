@@ -9,6 +9,7 @@ pub mod castv2;
 pub mod castv2_client;
 pub mod companion;
 pub mod hap;
+pub mod hls_h264;
 pub mod i18n;
 pub mod mdns;
 pub mod receiver;

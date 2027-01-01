@@ -30,6 +30,7 @@ fn print_help() {
     println!("  --send-photo <ip[:port]> [pin]      HAP-pair & send a test JPEG via PUT /photo (no stop)");
     println!("  --pair-airplay <ip[:port]>          Probe & HAP-pair with an AirPlay 2 receiver");
     println!("  --pair-airplay-pin <ip[:port]> <p>  Pair with PIN & test encrypted photo/play/stop");
+    println!("  --cast-airplay2 <ip[:port]> <pin>   Test AirPlay 2 VideoV2 HLS (SETUP type 130 + /command)");
     println!("  --test-castv2 <ip[:port]>           Connect over TLS, status & volume on Cast v2");
     println!("  --mirror-castv2 <ip[:port]>         Launch Default Media Receiver & mirror screen");
     println!("  --test-receiver                     Run full loopback self-test on ReceiverServer");
@@ -80,6 +81,7 @@ fn main() -> ExitCode {
     let mut locale_override: Option<String> = None;
     let mut pair_airplay: Option<String> = None;
     let mut pair_airplay_pin: Option<(String, String)> = None;
+    let mut cast_airplay2: Option<(String, String)> = None;
     let mut send_photo: Option<(String, Option<String>)> = None;
     let mut test_castv2: Option<String> = None;
     let mut mirror_castv2: Option<String> = None;
@@ -138,6 +140,13 @@ fn main() -> ExitCode {
                 (Some(t), Some(p)) => pair_airplay_pin = Some((t, p)),
                 _ => {
                     eprintln!("Error: --pair-airplay-pin requires <ip[:port]> <pin>");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--cast-airplay2" => match (args.next(), args.next()) {
+                (Some(t), Some(p)) => cast_airplay2 = Some((t, p)),
+                _ => {
+                    eprintln!("Error: --cast-airplay2 requires <ip[:port]> <pin>");
                     return ExitCode::FAILURE;
                 }
             },
@@ -238,6 +247,58 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if let Some((target, pin)) = cast_airplay2 {
+        let (ip, port) = match parse_ip_port(&target, 7000) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let pending = match AirPlayClient::begin_hap_pin_pairing(ip, port) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ERROR] begin_hap_pin_pairing failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut client = match pending.finish_with_pin(&pin) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ERROR] finish_with_pin failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut srv = match ScreenStreamServer::start(ip, 6) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[ERROR] ScreenStreamServer start failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let jpeg = encode_screen_jpeg(160, 120, 60).unwrap_or_else(|_| vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        let photo_status = client.send_photo(&jpeg).map(|r| r.status_code).unwrap_or(501);
+        println!("[INFO] PUT /photo status={photo_status}; starting AirPlay 2 VideoV2 HLS");
+        let ap2 = match client.start_airplay2_video_url(srv.local_ip, &srv.hls_url) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[ERROR] start_airplay2_video_url failed: {e}");
+                srv.shutdown();
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = client.send_feedback(&ap2) {
+            eprintln!("[ERROR] POST /feedback failed: {e}");
+            client.stop_airplay2_video(ap2);
+            srv.shutdown();
+            return ExitCode::FAILURE;
+        }
+        client.stop_airplay2_video(ap2);
+        srv.shutdown();
+        println!("[OK] AirPlay 2 VideoV2 HLS (SETUP type 130 + EventChannel + /command + feedback + TEARDOWN) succeeded");
+        return ExitCode::SUCCESS;
     }
 
     if let Some((target, pin)) = pair_airplay_pin {
@@ -459,24 +520,41 @@ fn main() -> ExitCode {
         };
         let ok_resp = fetch(&snap_path);
         let bad_resp = fetch("invalid-token/screen.jpg");
+        let hls_path = snap_path.replace("screen.jpg", "stream.m3u8");
+        let seg_path = snap_path.replace("screen.jpg", "seg-1.ts");
+        let hls_resp = fetch(&hls_path);
+        let seg_resp = fetch(&seg_path);
         srv.shutdown();
-        match (ok_resp, bad_resp) {
-            (Ok(ok_b), Ok(bad_b))
+        match (ok_resp, bad_resp, hls_resp, seg_resp) {
+            (Ok(ok_b), Ok(bad_b), Ok(hls_b), Ok(seg_b))
                 if ok_b.starts_with(b"HTTP/1.1 200")
                     && ok_b.windows(2).any(|w| w == [0xFF, 0xD8])
-                    && bad_b.starts_with(b"HTTP/1.1 404") =>
+                    && bad_b.starts_with(b"HTTP/1.1 404")
+                    && hls_b.starts_with(b"HTTP/1.1 200")
+                    && hls_b.windows(7).any(|w| w == b"#EXTM3U")
+                    && seg_b.starts_with(b"HTTP/1.1 200")
+                    && seg_b.windows(4).any(|w| w == b"\r\n\r\n") =>
             {
+                let sep = seg_b.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+                let ts_body = &seg_b[sep + 4..];
+                if ts_body.is_empty() || !ts_body.len().is_multiple_of(188) || ts_body[0] != 0x47 {
+                    eprintln!("[ERROR] Invalid MPEG-TS HLS segment ({} bytes)", ts_body.len());
+                    return ExitCode::FAILURE;
+                }
                 println!(
-                    "[OK] ScreenStreamServer live screen JPEG ({} bytes) + bad-token 404 verified",
-                    jpeg.len()
+                    "[OK] ScreenStreamServer live screen JPEG ({} bytes) + HLS MPEG-TS ({} bytes) + bad-token 404 verified",
+                    jpeg.len(),
+                    ts_body.len()
                 );
                 return ExitCode::SUCCESS;
             }
-            (a, b) => {
+            (a, b, c, d) => {
                 eprintln!(
-                    "[ERROR] ScreenStreamServer check failed: ok={:?} bad={:?}",
+                    "[ERROR] ScreenStreamServer check failed: ok={:?} bad={:?} hls={:?} seg={:?}",
                     a.map(|v| v.len()),
-                    b.map(|v| v.len())
+                    b.map(|v| v.len()),
+                    c.map(|v| v.len()),
+                    d.map(|v| v.len())
                 );
                 return ExitCode::FAILURE;
             }

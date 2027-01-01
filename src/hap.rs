@@ -430,6 +430,25 @@ impl HapCipher {
         })
     }
 
+    /// Creates a client-side cipher for the AirPlay 2 encrypted `EventChannel`
+    /// (`Events-Salt`, writing with `Events-Read-Encryption-Key` and reading
+    /// with `Events-Write-Encryption-Key` per Apple AirPlay 2 spec).
+    pub fn from_events_secret(shared_secret: &[u8; 32]) -> Result<Self, String> {
+        let hk = Hkdf::<Sha512>::new(Some(b"Events-Salt"), shared_secret);
+        let mut write_key = [0u8; 32];
+        let mut read_key = [0u8; 32];
+        hk.expand(b"Events-Read-Encryption-Key", &mut write_key)
+            .map_err(|_| "HKDF Events client write key expand failed")?;
+        hk.expand(b"Events-Write-Encryption-Key", &mut read_key)
+            .map_err(|_| "HKDF Events client read key expand failed")?;
+        Ok(Self {
+            write_cipher: ChaCha20Poly1305::new((&write_key).into()),
+            read_cipher: ChaCha20Poly1305::new((&read_key).into()),
+            write_nonce: 0,
+            read_nonce: 0,
+        })
+    }
+
     /// Creates a server-side mirror cipher from a 32-byte X25519 Pair-Verify
     /// shared secret (swapped read/write keys for the receiver side).
     pub fn from_pair_verify_secret_server(shared_secret: &[u8; 32]) -> Result<Self, String> {

@@ -363,7 +363,7 @@ impl CastView {
         enum ConnectOutcome {
             Connected(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String),
             NeedPin {
-                pending: PendingHapPairing,
+                pending: Box<PendingHapPairing>,
                 error: Option<PinPromptError>,
             },
             Backoff(String),
@@ -435,7 +435,7 @@ impl CastView {
                     {
                         return match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                             Ok(pending) => ConnectOutcome::NeedPin {
-                                pending,
+                                pending: Box::new(pending),
                                 error: None,
                             },
                             Err(e) if e.contains("HAP error [03]") => ConnectOutcome::Backoff(e),
@@ -461,7 +461,7 @@ impl CastView {
                             } else if is_airplay && expired {
                                 match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                                     Ok(next_pending) => ConnectOutcome::NeedPin {
-                                        pending: next_pending,
+                                        pending: Box::new(next_pending),
                                         error: Some(PinPromptError::Expired),
                                     },
                                     Err(e) if e.contains("HAP error [03]") => {
@@ -474,7 +474,7 @@ impl CastView {
                                 thread::sleep(Duration::from_millis(650));
                                 match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                                     Ok(next_pending) => ConnectOutcome::NeedPin {
-                                        pending: next_pending,
+                                        pending: Box::new(next_pending),
                                         error: pin_bg.is_some().then_some(PinPromptError::WrongPin),
                                     },
                                     Err(e) if e.contains("HAP error [03]") => {
@@ -535,7 +535,7 @@ impl CastView {
                                 view.tr("PIN expired — enter the new code.")
                             }
                         });
-                        view.pending_hap = Some(pending);
+                        view.pending_hap = Some(*pending);
                         view.banner = None;
                     }
                     ConnectOutcome::Backoff(raw) => {
@@ -2193,7 +2193,8 @@ fn sanitize_ui_text(raw: &str, max_chars: usize) -> String {
 fn redact_stream_url(url: &str) -> String {
     if let Some((scheme, rest)) = url.split_once("://") {
         let host = rest.split('/').next().unwrap_or("");
-        return format!("{scheme}://{host}/<redacted>/screen.mjpg");
+        let tail = rest.rsplit('/').next().unwrap_or("screen.mjpg");
+        return format!("{scheme}://{host}/<redacted>/{tail}");
     }
     "<redacted>".into()
 }
@@ -2399,32 +2400,74 @@ fn start_airplay_streaming_session_with_log(
             false
         }
     };
+    let mut airplay2_session = None;
     let mut fallback_srv = if !photo_ok {
         let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
-        sender_log(
-            &mut slog,
-            &format!(
-                "falling back to POST /play url={}",
-                redact_stream_url(&srv.mjpeg_url)
-            ),
-        );
-        match client.send_play(&srv.mjpeg_url, 0.0) {
-            Ok(r) if r.status_code < 400 => {
-                sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
-                Some(srv)
+        if client.has_pair_verify_secret() {
+            sender_log(
+                &mut slog,
+                &format!(
+                    "starting AirPlay 2 VideoV2 HLS url={}",
+                    redact_stream_url(&srv.hls_url)
+                ),
+            );
+            match client.start_airplay2_video_url(srv.local_ip, &srv.hls_url) {
+                Ok(ap2) => {
+                    sender_log(&mut slog, "AirPlay 2 VideoV2 HLS stream started (type 130)");
+                    airplay2_session = Some(ap2);
+                    Some(srv)
+                }
+                Err(ap2_err) => {
+                    sender_log(
+                        &mut slog,
+                        &format!("AirPlay 2 VideoV2 failed ({ap2_err}); trying legacy POST /play"),
+                    );
+                    match client.send_play(&srv.mjpeg_url, 0.0) {
+                        Ok(r) if r.status_code < 400 => {
+                            sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
+                            Some(srv)
+                        }
+                        Ok(r) => {
+                            sender_log(
+                                &mut slog,
+                                &format!("POST /play rejected: {}", r.status_line),
+                            );
+                            srv.shutdown();
+                            return Err(format!("AirPlay 2 streaming failed: {ap2_err}"));
+                        }
+                        Err(_) => {
+                            srv.shutdown();
+                            return Err(format!("AirPlay 2 streaming failed: {ap2_err}"));
+                        }
+                    }
+                }
             }
-            Ok(r) => {
-                sender_log(
-                    &mut slog,
-                    &format!("POST /play rejected: {}", r.status_line),
-                );
-                srv.shutdown();
-                return Err(format!("AirPlay /play rejected: {}", r.status_line));
-            }
-            Err(e) => {
-                sender_log(&mut slog, &format!("POST /play err: {e}"));
-                srv.shutdown();
-                return Err(format!("AirPlay /play failed: {e}"));
+        } else {
+            sender_log(
+                &mut slog,
+                &format!(
+                    "falling back to POST /play url={}",
+                    redact_stream_url(&srv.mjpeg_url)
+                ),
+            );
+            match client.send_play(&srv.mjpeg_url, 0.0) {
+                Ok(r) if r.status_code < 400 => {
+                    sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
+                    Some(srv)
+                }
+                Ok(r) => {
+                    sender_log(
+                        &mut slog,
+                        &format!("POST /play rejected: {}", r.status_line),
+                    );
+                    srv.shutdown();
+                    return Err(format!("AirPlay /play rejected: {}", r.status_line));
+                }
+                Err(e) => {
+                    sender_log(&mut slog, &format!("POST /play err: {e}"));
+                    srv.shutdown();
+                    return Err(format!("AirPlay /play failed: {e}"));
+                }
             }
         }
     } else {
@@ -2433,19 +2476,48 @@ fn start_airplay_streaming_session_with_log(
     let (tx, rx) = mpsc::channel::<SenderCmd>();
     let worker = thread::spawn(move || {
         let mut sent_frames: u64 = 1;
+        let mut last_feedback = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(SenderCmd::SetVolume(_)) => {}
                 Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     sender_log(&mut slog, "sender worker stopping by user request");
-                    let _ = client.send_stop();
+                    if let Some(ap2) = airplay2_session.take() {
+                        client.stop_airplay2_video(ap2);
+                    } else {
+                        let _ = client.send_stop();
+                    }
                     if let Some(mut srv) = fallback_srv.take() {
                         srv.shutdown();
                     }
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if photo_ok && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75) {
+                    if let Some(ref ap2) = airplay2_session {
+                        if ap2.is_ended() {
+                            sender_log(&mut slog, "AirPlay 2 receiver ended playback");
+                            if let Some(ap2_owned) = airplay2_session.take() {
+                                client.stop_airplay2_video(ap2_owned);
+                            }
+                            if let Some(mut srv) = fallback_srv.take() {
+                                srv.shutdown();
+                            }
+                            break;
+                        }
+                        if last_feedback.elapsed() >= Duration::from_secs(2) {
+                            last_feedback = Instant::now();
+                            if let Err(e) = client.send_feedback(ap2) {
+                                sender_log(&mut slog, &format!("POST /feedback failed: {e}"));
+                                if let Some(ap2_owned) = airplay2_session.take() {
+                                    client.stop_airplay2_video(ap2_owned);
+                                }
+                                if let Some(mut srv) = fallback_srv.take() {
+                                    srv.shutdown();
+                                }
+                                break;
+                            }
+                        }
+                    } else if photo_ok && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75) {
                         match client.send_photo(&jpg) {
                             Ok(r) if r.status_code < 400 => {
                                 sent_frames += 1;
