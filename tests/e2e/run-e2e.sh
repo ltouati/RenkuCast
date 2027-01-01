@@ -41,13 +41,25 @@ case_airplay_transient_and_pin_pairing() {
   echo "$PAIR_OUT" | grep -q "Encrypted OPTIONS"
 
   curl -fsS -X POST -H "Content-Type: application/json" \
-    -d '{"pin":"4242","status_flags":76}' "$AP_URL/_mock/config" >/dev/null
+    -d '{"pin":"4242","status_flags":1604}' "$AP_URL/_mock/config" >/dev/null
   ! /boot/system/apps/Cast --pair-airplay-pin "10.0.2.2:${AP_PORT}" 0000 > /tmp/cast_badpin.log 2>&1
   PIN_OUT="$(/boot/system/apps/Cast --pair-airplay-pin "10.0.2.2:${AP_PORT}" 4242)"
-  echo "$PIN_OUT" | grep -q "Encrypted OPTIONS + photo + play + stop succeeded"
+  echo "$PIN_OUT" | grep -q "Encrypted OPTIONS + photo + play + stop + zero-PIN Pair-Verify reconnect succeeded"
+
+  # Verify HAP backoff [03] retry delay propagation
+  curl -fsS -X POST -H "Content-Type: application/json" \
+    -d '{"backoff_secs":120}' "$AP_URL/_mock/config" >/dev/null
+  ! /boot/system/apps/Cast --pair-airplay-pin "10.0.2.2:${AP_PORT}" 4242 > /tmp/cast_backoff.log 2>&1
+  grep -q 'HAP error \[03\] (retry after 120s)' /tmp/cast_backoff.log
+  curl -fsS -X POST -H "Content-Type: application/json" \
+    -d '{"backoff_secs":0}' "$AP_URL/_mock/config" >/dev/null
 
   AP_REP="$(curl -fsS "$AP_URL/_mock/report")"
+  echo "$AP_REP" | grep -q '"pair_pin_starts": 3'
+  echo "$AP_REP" | grep -q '"RenkuOS"'
   echo "$AP_REP" | grep -q '"pair_setup_successes": 2'
+  echo "$AP_REP" | grep -q '"pair_setup_m5_successes": 1'
+  echo "$AP_REP" | grep -q '"pair_verify_successes": 2'
   echo "$AP_REP" | grep -q '"pair_setup_failures": 1'
   echo "$AP_REP" | grep -q '"photos_received": 1'
   echo "$AP_REP" | grep -q '"play_requests": 1'

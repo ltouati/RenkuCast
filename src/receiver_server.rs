@@ -16,7 +16,8 @@ use crate::airplay::{MAX_RTSP_HEADER_BYTES, RtspRequest, constant_time_eq};
 use crate::hap::{
     HAP_BLOCK_MAX, HAP_FLAG_TRANSIENT, HapCipher, PairVerifyServer, SrpServerSession,
     TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_FLAGS, TLV_PROOF, TLV_PUBLIC_KEY, TLV_SALT, TLV_STATE,
-    csprng_bytes, ed25519_public_key, tlv8_decode, tlv8_encode, tlv8_find,
+    csprng_bytes, ed25519_public_key, handle_pair_setup_m5_server, tlv8_decode, tlv8_encode,
+    tlv8_find,
 };
 use crate::mdns::{
     MAX_MDNS_PACKET_BYTES, MDNS_ADDR, MDNS_PORT, encode_airplay_announcement,
@@ -39,6 +40,19 @@ const MAX_CONCURRENT_CONNS: usize = 4;
 const EVENT_QUEUE_CAPACITY: usize = 16;
 const MAX_FAILED_PIN_ATTEMPTS: u32 = 5;
 const PIN_LOCKOUT_SECS: u64 = 60;
+const MAX_PAIRED_CLIENTS: usize = 64;
+
+#[derive(Clone)]
+struct PairedClient {
+    client_id: Vec<u8>,
+    client_ltpk: [u8; 32],
+}
+
+struct PairRegister {
+    client_id: Vec<u8>,
+    client_ltpk: [u8; 32],
+    ack: SyncSender<()>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiverEvent {
@@ -104,6 +118,8 @@ struct SharedConfig {
     lan_ip: Ipv4Addr,
     ed25519_seed: [u8; 32],
     lockout: PinLockout,
+    paired_clients: Vec<PairedClient>,
+    pair_tx: mpsc::Sender<PairRegister>,
 }
 
 pub struct ReceiverServer {
@@ -140,6 +156,8 @@ impl ReceiverServer {
             let mut required_pin: Option<String> = None;
             let active_conns = Arc::new(AtomicUsize::new(0));
             let mut active_peers: Vec<(Ipv4Addr, Arc<AtomicBool>)> = Vec::new();
+            let mut paired_clients: Vec<PairedClient> = Vec::new();
+            let (pair_tx, pair_rx) = mpsc::channel::<PairRegister>();
             let lockout = PinLockout::new();
             let mut mdns_responder = MdnsResponder::new(&device_name, actual_port);
             if mode != ReceiverMode::Off {
@@ -148,6 +166,18 @@ impl ReceiverServer {
             let mut last_announce = Instant::now();
 
             while !stop_bg.load(Ordering::Acquire) {
+                while let Ok(reg) = pair_rx.try_recv() {
+                    paired_clients.retain(|c| c.client_id != reg.client_id);
+                    paired_clients.push(PairedClient {
+                        client_id: reg.client_id,
+                        client_ltpk: reg.client_ltpk,
+                    });
+                    if paired_clients.len() > MAX_PAIRED_CLIENTS {
+                        let excess = paired_clients.len() - MAX_PAIRED_CLIENTS;
+                        paired_clients.drain(0..excess);
+                    }
+                    let _ = reg.ack.try_send(());
+                }
                 while let Ok(cmd) = ctrl_rx.try_recv() {
                     match cmd {
                         ReceiverControl::SetMode(next) => {
@@ -159,6 +189,7 @@ impl ReceiverServer {
                                     flag.store(true, Ordering::Release);
                                 }
                                 active_peers.clear();
+                                paired_clients.clear();
                                 mdns_responder.stop_advertising();
                             } else if turned_on {
                                 mdns_responder.announce(120);
@@ -167,6 +198,7 @@ impl ReceiverServer {
                         }
                         ReceiverControl::SetPin(pin) => {
                             required_pin = pin;
+                            paired_clients.clear();
                         }
                         ReceiverControl::DisconnectPeer(target_ip) => {
                             for (ip, flag) in &active_peers {
@@ -224,6 +256,8 @@ impl ReceiverServer {
                             lan_ip: detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST),
                             ed25519_seed,
                             lockout: lockout.clone(),
+                            paired_clients: paired_clients.clone(),
+                            pair_tx: pair_tx.clone(),
                         };
                         let stop_c = Arc::clone(&stop_bg);
                         let tx_c = event_tx.clone();
@@ -350,7 +384,7 @@ fn handle_connection(
     let mut plain_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut enc_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut cipher: Option<HapCipher> = None;
-    let mut pending_srp: Option<SrpServerSession> = None;
+    let mut pending_srp: Option<PendingPairSetup> = None;
     let mut pending_pv: Option<PairVerifyServer> = None;
     let mut last_activity = Instant::now();
 
@@ -394,7 +428,13 @@ fn handle_connection(
         match (req.method.as_str(), uri_path) {
             ("GET", "/info") => {
                 let pk = ed25519_public_key(&cfg.ed25519_seed);
-                let plist_bytes = build_airplay_info_bplist(&cfg.device_name, cfg.lan_ip, &pk);
+                let flags = if cfg.mode == ReceiverMode::AskFirst && cfg.required_pin.is_some() {
+                    0x204
+                } else {
+                    0x004
+                };
+                let plist_bytes =
+                    build_airplay_info_bplist_with_flags(&cfg.device_name, cfg.lan_ip, &pk, flags);
                 if write_response(
                     &mut stream,
                     &mut cipher,
@@ -518,9 +558,10 @@ fn handle_connection(
                 }
             }
             ("POST", "/pair-verify") => {
-                // Only allow unauthenticated /pair-verify in CurrentNetwork mode
-                // when not locked out; AskFirst mode requires PIN-verified /pair-setup.
-                if cipher.is_some() || cfg.mode == ReceiverMode::AskFirst {
+                // In AskFirst mode, /pair-verify requires a client whose Ed25519
+                // public key was previously registered via PIN-authenticated
+                // /pair-setup (M1-M6). Unpaired peers are rejected with HAP [02].
+                if cipher.is_some() {
                     let err_m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_ERROR, &[0x02])]);
                     let _ = write_response(
                         &mut stream,
@@ -569,9 +610,11 @@ fn handle_connection(
                     break;
                 }
                 if auth_failed {
+                    cfg.lockout.record_failure();
                     break;
                 }
                 if let Some(c) = new_cipher {
+                    cfg.lockout.record_success();
                     cipher = Some(c);
                 }
             }
@@ -756,10 +799,25 @@ fn parse_tlv_le_u32(bytes: &[u8]) -> u32 {
     val
 }
 
+enum PendingPairSetup {
+    AwaitingM3 {
+        srp: SrpServerSession,
+        transient: bool,
+    },
+    AwaitingM5 {
+        session_key: [u8; 64],
+    },
+}
+
+fn receiver_server_id(lan_ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = lan_ip.octets();
+    format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}")
+}
+
 fn handle_pair_setup(
     body: &[u8],
     cfg: &SharedConfig,
-    pending_srp: &mut Option<SrpServerSession>,
+    pending_srp: &mut Option<PendingPairSetup>,
 ) -> Option<(Vec<u8>, Option<HapCipher>, bool)> {
     let tlvs = tlv8_decode(body).ok()?;
     let state = tlv8_find(&tlvs, TLV_STATE).and_then(|s| s.first().copied())?;
@@ -780,23 +838,62 @@ fn handle_pair_setup(
                 (TLV_SALT, srp.salt()),
                 (TLV_PUBLIC_KEY, srp.public_b()),
             ]);
-            *pending_srp = Some(srp);
+            *pending_srp = Some(PendingPairSetup::AwaitingM3 {
+                srp,
+                transient: is_transient,
+            });
             Some((m2, None, false))
         }
         3 => {
-            let srp = pending_srp.take()?;
+            let PendingPairSetup::AwaitingM3 { srp, transient } = pending_srp.take()? else {
+                return None;
+            };
             let client_a = tlv8_find(&tlvs, TLV_PUBLIC_KEY)?;
             let client_m1 = tlv8_find(&tlvs, TLV_PROOF)?;
             match srp.verify_client(client_a, client_m1) {
                 Ok((m2_proof, session_key)) => {
-                    let cipher = HapCipher::from_srp_session_key_server(&session_key).ok()?;
                     let m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_PROOF, &m2_proof)]);
-                    Some((m4, Some(cipher), false))
+                    if transient {
+                        let cipher = HapCipher::from_srp_session_key_server(&session_key).ok()?;
+                        Some((m4, Some(cipher), false))
+                    } else {
+                        *pending_srp = Some(PendingPairSetup::AwaitingM5 { session_key });
+                        Some((m4, None, false))
+                    }
                 }
                 Err(_) => {
                     // HAP Authentication error (0x02)
                     let err_m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_ERROR, &[0x02])]);
                     Some((err_m4, None, true))
+                }
+            }
+        }
+        5 => {
+            let PendingPairSetup::AwaitingM5 { session_key } = pending_srp.take()? else {
+                return None;
+            };
+            let enc_m5 = tlv8_find(&tlvs, TLV_ENCRYPTED_DATA)?;
+            let server_id = receiver_server_id(cfg.lan_ip);
+            match handle_pair_setup_m5_server(&session_key, &server_id, &cfg.ed25519_seed, enc_m5) {
+                Ok(res) => {
+                    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                    if cfg
+                        .pair_tx
+                        .send(PairRegister {
+                            client_id: res.client_id,
+                            client_ltpk: res.client_ltpk,
+                            ack: ack_tx,
+                        })
+                        .is_ok()
+                    {
+                        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+                    }
+                    cfg.lockout.record_success();
+                    Some((res.m6_tlv, None, false))
+                }
+                Err(_) => {
+                    let err_m6 = tlv8_encode(&[(TLV_STATE, &[0x06]), (TLV_ERROR, &[0x02])]);
+                    Some((err_m6, None, true))
                 }
             }
         }
@@ -811,8 +908,7 @@ fn handle_pair_verify(
 ) -> Option<(Vec<u8>, Option<HapCipher>, bool)> {
     let tlvs = tlv8_decode(body).ok()?;
     let state = tlv8_find(&tlvs, TLV_STATE).and_then(|s| s.first().copied())?;
-    let [a, b, c, d] = cfg.lan_ip.octets();
-    let server_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+    let server_id = receiver_server_id(cfg.lan_ip);
     match state {
         1 => {
             let client_pub = tlv8_find(&tlvs, TLV_PUBLIC_KEY)?;
@@ -823,7 +919,13 @@ fn handle_pair_verify(
         3 => {
             let pv = pending_pv.take()?;
             let enc = tlv8_find(&tlvs, TLV_ENCRYPTED_DATA)?;
-            match pv.finish(enc) {
+            let require_paired = cfg.mode == ReceiverMode::AskFirst;
+            match pv.finish_with_lookup(enc, require_paired, |client_id| {
+                cfg.paired_clients
+                    .iter()
+                    .find(|c| c.client_id.as_slice() == client_id)
+                    .map(|c| c.client_ltpk)
+            }) {
                 Ok((m4, cipher)) => Some((m4, Some(cipher), false)),
                 Err(_) => {
                     let err_m4 = tlv8_encode(&[(TLV_STATE, &[0x04]), (TLV_ERROR, &[0x02])]);
@@ -1010,8 +1112,16 @@ fn read_next_request(
 }
 
 pub fn build_airplay_info_bplist(device_name: &str, ip: Ipv4Addr, pk: &[u8; 32]) -> Vec<u8> {
-    let [a, b, c, d] = ip.octets();
-    let device_id = format!("52:45:{a:02X}:{b:02X}:{c:02X}:{d:02X}");
+    build_airplay_info_bplist_with_flags(device_name, ip, pk, 4)
+}
+
+fn build_airplay_info_bplist_with_flags(
+    device_name: &str,
+    ip: Ipv4Addr,
+    pk: &[u8; 32],
+    status_flags: u64,
+) -> Vec<u8> {
+    let server_id = receiver_server_id(ip);
     let mut display = plist::Dictionary::new();
     display.insert("height".into(), plist::Value::Integer(1080.into()));
     display.insert("width".into(), plist::Value::Integer(1920.into()));
@@ -1019,12 +1129,12 @@ pub fn build_airplay_info_bplist(device_name: &str, ip: Ipv4Addr, pk: &[u8; 32])
     display.insert("overscanned".into(), plist::Value::Boolean(false));
 
     let mut root = plist::Dictionary::new();
-    root.insert("deviceID".into(), plist::Value::String(device_id));
+    root.insert("deviceID".into(), plist::Value::String(server_id));
     root.insert("features".into(), plist::Value::Integer(130_367_356_919u64.into()));
     root.insert("model".into(), plist::Value::String("MacBookPro18,1".into()));
     root.insert("name".into(), plist::Value::String(device_name.to_string()));
     root.insert("sourceVersion".into(), plist::Value::String("220.68".into()));
-    root.insert("statusFlags".into(), plist::Value::Integer(4.into()));
+    root.insert("statusFlags".into(), plist::Value::Integer(status_flags.into()));
     root.insert("vv".into(), plist::Value::Integer(2.into()));
     root.insert("pk".into(), plist::Value::Data(pk.to_vec()));
     root.insert(

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use renku_cast::airplay_client::{AirPlayClient, PendingHapPairing};
 use renku_cast::castv2_client::CastV2Client;
 use renku_cast::companion::{BoundedLog, CompanionReceiver, find_companion_binary};
+use renku_cast::hap::AirPlayPairingStore;
 use renku_cast::i18n::Catalog;
 use renku_cast::mdns::{CastProtocol, DiscoveredDevice, discover_lan_devices};
 use renku_cast::receiver::{
@@ -357,15 +358,15 @@ impl CastView {
         enum PinPromptError {
             WrongPin,
             Expired,
-            Backoff(String),
         }
 
         enum ConnectOutcome {
             Connected(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String),
             NeedPin {
-                pending: Option<PendingHapPairing>,
+                pending: PendingHapPairing,
                 error: Option<PinPromptError>,
             },
+            Backoff(String),
             Failed(String),
         }
 
@@ -379,50 +380,92 @@ impl CastView {
                         dev_bg.protocol,
                         CastProtocol::AirPlay | CastProtocol::RaopAudio
                     );
-                    // On initial click (no PIN typed yet), check GET /info statusFlags so
-                    // Apple TVs advertising PIN / OneTimePairingRequired (0x200) open a single
-                    // clean M1->M2 pairing session without triggering HAP error [03] backoff.
+                    let probed_info = if is_airplay && pin_bg.is_none() && pending_hap.is_none() {
+                        AirPlayClient::probe_device_info(dev_bg.ip, dev_bg.port)
+                    } else {
+                        None
+                    };
+                    let probed_device_id = probed_info
+                        .as_ref()
+                        .and_then(|info| info.device_id.clone());
+
+                    // Fast path: if we already paired with this Apple TV earlier,
+                    // authenticate directly via POST /pair-verify with zero PIN prompt.
                     if is_airplay
                         && pin_bg.is_none()
                         && pending_hap.is_none()
-                        && AirPlayClient::info_requires_pin(dev_bg.ip, dev_bg.port)
+                        && let Some(ref dev_id) = probed_device_id
+                        && let Some(saved_creds) = AirPlayPairingStore::load(dev_id)
+                    {
+                        match AirPlayClient::connect_hap_verify(
+                            dev_bg.ip,
+                            dev_bg.port,
+                            &saved_creds,
+                        ) {
+                            Ok(client) => {
+                                return match start_airplay_streaming_session(&dev_bg, client) {
+                                    Ok((tx, handle, detail)) => {
+                                        ConnectOutcome::Connected(tx, handle, detail)
+                                    }
+                                    Err(err) => ConnectOutcome::Failed(err),
+                                };
+                            }
+                            Err(e) if e.contains("HAP error [03]") => {
+                                return ConnectOutcome::Backoff(e);
+                            }
+                            Err(_) => {
+                                // Stale pairing (e.g. Apple TV reset pairings): clear and fall
+                                // through to interactive PIN pairing.
+                                let _ = AirPlayPairingStore::remove(dev_id);
+                            }
+                        }
+                    }
+
+                    // On initial click (no PIN typed yet), check GET /info statusFlags so
+                    // Apple TVs advertising PIN / OneTimePairingRequired (0x200) open a single
+                    // clean /pair-pin-start + M1->M2 pairing session without triggering HAP
+                    // backoff. If the Apple TV returns HAP error [03], show a cooldown banner
+                    // instead of popping an empty PIN modal with nothing on the TV screen.
+                    if is_airplay
+                        && pin_bg.is_none()
+                        && pending_hap.is_none()
+                        && probed_info.as_ref().is_some_and(|info| {
+                            AirPlayClient::status_flags_require_pin(info.status_flags)
+                        })
                     {
                         return match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                             Ok(pending) => ConnectOutcome::NeedPin {
-                                pending: Some(pending),
+                                pending,
                                 error: None,
                             },
-                            Err(e) if e.contains("HAP error [03]") => ConnectOutcome::NeedPin {
-                                pending: None,
-                                error: Some(PinPromptError::Backoff(e)),
-                            },
+                            Err(e) if e.contains("HAP error [03]") => ConnectOutcome::Backoff(e),
                             Err(e) => ConnectOutcome::Failed(e),
                         };
                     }
 
-                    match open_real_cast_session(&dev_bg, pin_bg.as_deref(), pending_hap) {
+                    match open_real_cast_session(
+                        &dev_bg,
+                        pin_bg.as_deref(),
+                        pending_hap,
+                        probed_device_id.as_deref(),
+                    ) {
                         Ok((tx, handle, detail)) => ConnectOutcome::Connected(tx, handle, detail),
                         Err(err) => {
                             let wrong_pin = err.contains("HAP error [02]");
                             let backoff = err.contains("HAP error [03]");
                             let expired = err.contains("PIN session expired");
                             if is_airplay && backoff {
-                                // Never hammer Apple TV during HAP backoff (doing so extends RetryDelay).
-                                ConnectOutcome::NeedPin {
-                                    pending: None,
-                                    error: Some(PinPromptError::Backoff(err)),
-                                }
+                                // Never hammer Apple TV during HAP backoff or show a PIN modal
+                                // when the TV is not displaying any PIN.
+                                ConnectOutcome::Backoff(err)
                             } else if is_airplay && expired {
                                 match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                                     Ok(next_pending) => ConnectOutcome::NeedPin {
-                                        pending: Some(next_pending),
+                                        pending: next_pending,
                                         error: Some(PinPromptError::Expired),
                                     },
                                     Err(e) if e.contains("HAP error [03]") => {
-                                        ConnectOutcome::NeedPin {
-                                            pending: None,
-                                            error: Some(PinPromptError::Backoff(e)),
-                                        }
+                                        ConnectOutcome::Backoff(e)
                                     }
                                     Err(e) => ConnectOutcome::Failed(e),
                                 }
@@ -431,19 +474,13 @@ impl CastView {
                                 thread::sleep(Duration::from_millis(650));
                                 match AirPlayClient::begin_hap_pin_pairing(dev_bg.ip, dev_bg.port) {
                                     Ok(next_pending) => ConnectOutcome::NeedPin {
-                                        pending: Some(next_pending),
+                                        pending: next_pending,
                                         error: pin_bg.is_some().then_some(PinPromptError::WrongPin),
                                     },
                                     Err(e) if e.contains("HAP error [03]") => {
-                                        ConnectOutcome::NeedPin {
-                                            pending: None,
-                                            error: Some(PinPromptError::Backoff(e)),
-                                        }
+                                        ConnectOutcome::Backoff(e)
                                     }
-                                    Err(_) => ConnectOutcome::NeedPin {
-                                        pending: None,
-                                        error: pin_bg.is_some().then_some(PinPromptError::WrongPin),
-                                    },
+                                    Err(e) => ConnectOutcome::Failed(e),
                                 }
                             } else {
                                 ConnectOutcome::Failed(err)
@@ -497,10 +534,17 @@ impl CastView {
                             PinPromptError::Expired => {
                                 view.tr("PIN expired — enter the new code.")
                             }
-                            PinPromptError::Backoff(raw) => view.format_backoff_localized(&raw),
                         });
-                        view.pending_hap = pending;
+                        view.pending_hap = Some(pending);
                         view.banner = None;
+                    }
+                    ConnectOutcome::Backoff(raw) => {
+                        view.pin_prompt_device = None;
+                        view.pin_input.clear();
+                        view.pin_error = None;
+                        view.pending_hap = None;
+                        let msg = view.format_backoff_localized(&raw);
+                        view.set_banner(msg, true);
                     }
                     ConnectOutcome::Failed(err) => {
                         view.pin_prompt_device = None;
@@ -2206,6 +2250,7 @@ fn open_real_cast_session(
     dev: &DiscoveredDevice,
     pin: Option<&str>,
     pending_hap: Option<PendingHapPairing>,
+    probed_device_id: Option<&str>,
 ) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
     let mut slog = BoundedLog::open_private("sender.log");
     sender_log(
@@ -2254,126 +2299,181 @@ fn open_real_cast_session(
             Ok((tx, worker, "Google Cast".into()))
         }
         CastProtocol::AirPlay | CastProtocol::RaopAudio => {
-            let mut client = match (pending_hap, pin) {
-                (Some(pending), Some(p)) if !p.is_empty() => match pending.finish_with_pin(p) {
-                    Ok(c) => {
-                        sender_log(&mut slog, "HAP M3->M4 completed on live pending session");
-                        c
+            let client = match (pending_hap, pin) {
+                (Some(pending), Some(p)) if !p.is_empty() => {
+                    match pending.finish_with_pin_and_creds(p) {
+                        Ok((c, creds)) => {
+                            sender_log(
+                                &mut slog,
+                                "HAP M3->M6 + Pair-Verify completed on live pending session",
+                            );
+                            let save_key = probed_device_id
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    AirPlayClient::probe_device_info(dev.ip, dev.port)
+                                        .and_then(|i| i.device_id)
+                                })
+                                .unwrap_or_else(|| {
+                                    String::from_utf8_lossy(&creds.atv_id).to_string()
+                                });
+                            if !save_key.is_empty() {
+                                if let Err(e) = AirPlayPairingStore::save(&save_key, &creds) {
+                                    sender_log(
+                                        &mut slog,
+                                        &format!("failed to save AirPlay pairing credentials: {e}"),
+                                    );
+                                } else {
+                                    sender_log(
+                                        &mut slog,
+                                        "persisted AirPlay HAP credentials for future zero-PIN reconnect",
+                                    );
+                                }
+                            }
+                            c
+                        }
+                        Err(e)
+                            if e.contains("HAP error [02]")
+                                || e.contains("HAP error [03]")
+                                || e.contains("proof verification failed")
+                                || e.contains("PIN session expired") =>
+                        {
+                            sender_log(&mut slog, &format!("pending finish_with_pin rejected: {e}"));
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            // Pending TCP socket dropped while waiting for PIN; fail closed as
+                            // expired so the user enters the newly displayed TV PIN rather than
+                            // silently re-submitting a stale PIN.
+                            sender_log(
+                                &mut slog,
+                                &format!(
+                                    "pending session closed before M3 ({e}); requesting fresh PIN"
+                                ),
+                            );
+                            return Err("AirPlay PIN session expired".into());
+                        }
                     }
-                    Err(e)
-                        if e.contains("HAP error [02]")
-                            || e.contains("HAP error [03]")
-                            || e.contains("proof verification failed")
-                            || e.contains("PIN session expired") =>
-                    {
-                        sender_log(&mut slog, &format!("pending finish_with_pin rejected: {e}"));
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        // Pending TCP socket dropped while waiting for PIN; fail closed as
-                        // expired so the user enters the newly displayed TV PIN rather than
-                        // silently re-submitting a stale PIN.
-                        sender_log(
-                            &mut slog,
-                            &format!("pending session closed before M3 ({e}); requesting fresh PIN"),
-                        );
-                        return Err("AirPlay PIN session expired".into());
-                    }
-                },
+                }
                 _ => AirPlayClient::connect_hap_transient(dev.ip, dev.port, pin)
                     .inspect_err(|e| sender_log(&mut slog, &format!("HAP connect failed: {e}")))?,
             };
-            sender_log(&mut slog, "HAP encrypted channel established");
-            match client.send_options() {
-                Ok(r) => sender_log(&mut slog, &format!("OPTIONS -> {}", r.status_line)),
-                Err(e) => sender_log(&mut slog, &format!("OPTIONS err: {e}")),
-            }
-            let first_jpg = encode_screen_jpeg(1280, 720, 75)?;
-            let photo_res = client.send_photo(&first_jpg);
-            let photo_ok = match &photo_res {
-                Ok(r) => {
-                    sender_log(
-                        &mut slog,
-                        &format!("PUT /photo #1 -> {} ({} bytes)", r.status_line, first_jpg.len()),
-                    );
-                    r.status_code < 400
-                }
-                Err(e) => {
-                    sender_log(&mut slog, &format!("PUT /photo #1 err: {e}"));
-                    false
-                }
-            };
-            let mut fallback_srv = if !photo_ok {
-                let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
-                sender_log(
-                    &mut slog,
-                    &format!("falling back to POST /play url={}", redact_stream_url(&srv.mjpeg_url)),
-                );
-                match client.send_play(&srv.mjpeg_url, 0.0) {
-                    Ok(r) if r.status_code < 400 => {
-                        sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
-                        Some(srv)
-                    }
-                    Ok(r) => {
-                        sender_log(&mut slog, &format!("POST /play rejected: {}", r.status_line));
-                        srv.shutdown();
-                        return Err(format!("AirPlay /play rejected: {}", r.status_line));
-                    }
-                    Err(e) => {
-                        sender_log(&mut slog, &format!("POST /play err: {e}"));
-                        srv.shutdown();
-                        return Err(format!("AirPlay /play failed: {e}"));
-                    }
-                }
-            } else {
-                None
-            };
-            let (tx, rx) = mpsc::channel::<SenderCmd>();
-            let worker = thread::spawn(move || {
-                let mut sent_frames: u64 = 1;
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(SenderCmd::SetVolume(_)) => {}
-                        Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            sender_log(&mut slog, "sender worker stopping by user request");
-                            let _ = client.send_stop();
-                            if let Some(mut srv) = fallback_srv.take() {
-                                srv.shutdown();
-                            }
-                            break;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if photo_ok && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75) {
-                                match client.send_photo(&jpg) {
-                                    Ok(r) if r.status_code < 400 => {
-                                        sent_frames += 1;
-                                        if sent_frames <= 3 || sent_frames.is_multiple_of(40) {
-                                            sender_log(
-                                                &mut slog,
-                                                &format!("PUT /photo #{sent_frames} -> {}", r.status_line),
-                                            );
-                                        }
-                                    }
-                                    Ok(r) => {
-                                        sender_log(
-                                            &mut slog,
-                                            &format!("PUT /photo failed status: {}", r.status_line),
-                                        );
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        sender_log(&mut slog, &format!("PUT /photo err: {e}"));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-            Ok((tx, worker, "AirPlay".into()))
+            start_airplay_streaming_session_with_log(dev, client, slog)
         }
     }
+}
+
+fn start_airplay_streaming_session(
+    dev: &DiscoveredDevice,
+    client: AirPlayClient,
+) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
+    let slog = BoundedLog::open_private("sender.log");
+    start_airplay_streaming_session_with_log(dev, client, slog)
+}
+
+fn start_airplay_streaming_session_with_log(
+    dev: &DiscoveredDevice,
+    mut client: AirPlayClient,
+    mut slog: Option<BoundedLog>,
+) -> Result<(mpsc::Sender<SenderCmd>, thread::JoinHandle<()>, String), String> {
+    sender_log(&mut slog, "HAP encrypted channel established");
+    match client.send_options() {
+        Ok(r) => sender_log(&mut slog, &format!("OPTIONS -> {}", r.status_line)),
+        Err(e) => sender_log(&mut slog, &format!("OPTIONS err: {e}")),
+    }
+    let first_jpg = encode_screen_jpeg(1280, 720, 75)?;
+    let photo_res = client.send_photo(&first_jpg);
+    let photo_ok = match &photo_res {
+        Ok(r) => {
+            sender_log(
+                &mut slog,
+                &format!(
+                    "PUT /photo #1 -> {} ({} bytes)",
+                    r.status_line,
+                    first_jpg.len()
+                ),
+            );
+            r.status_code < 400
+        }
+        Err(e) => {
+            sender_log(&mut slog, &format!("PUT /photo #1 err: {e}"));
+            false
+        }
+    };
+    let mut fallback_srv = if !photo_ok {
+        let mut srv = ScreenStreamServer::start(dev.ip, 6)?;
+        sender_log(
+            &mut slog,
+            &format!(
+                "falling back to POST /play url={}",
+                redact_stream_url(&srv.mjpeg_url)
+            ),
+        );
+        match client.send_play(&srv.mjpeg_url, 0.0) {
+            Ok(r) if r.status_code < 400 => {
+                sender_log(&mut slog, &format!("POST /play -> {}", r.status_line));
+                Some(srv)
+            }
+            Ok(r) => {
+                sender_log(
+                    &mut slog,
+                    &format!("POST /play rejected: {}", r.status_line),
+                );
+                srv.shutdown();
+                return Err(format!("AirPlay /play rejected: {}", r.status_line));
+            }
+            Err(e) => {
+                sender_log(&mut slog, &format!("POST /play err: {e}"));
+                srv.shutdown();
+                return Err(format!("AirPlay /play failed: {e}"));
+            }
+        }
+    } else {
+        None
+    };
+    let (tx, rx) = mpsc::channel::<SenderCmd>();
+    let worker = thread::spawn(move || {
+        let mut sent_frames: u64 = 1;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(SenderCmd::SetVolume(_)) => {}
+                Ok(SenderCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    sender_log(&mut slog, "sender worker stopping by user request");
+                    let _ = client.send_stop();
+                    if let Some(mut srv) = fallback_srv.take() {
+                        srv.shutdown();
+                    }
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if photo_ok && let Ok(jpg) = encode_screen_jpeg(1280, 720, 75) {
+                        match client.send_photo(&jpg) {
+                            Ok(r) if r.status_code < 400 => {
+                                sent_frames += 1;
+                                if sent_frames <= 3 || sent_frames.is_multiple_of(40) {
+                                    sender_log(
+                                        &mut slog,
+                                        &format!("PUT /photo #{sent_frames} -> {}", r.status_line),
+                                    );
+                                }
+                            }
+                            Ok(r) => {
+                                sender_log(
+                                    &mut slog,
+                                    &format!("PUT /photo failed status: {}", r.status_line),
+                                );
+                                break;
+                            }
+                            Err(e) => {
+                                sender_log(&mut slog, &format!("PUT /photo err: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok((tx, worker, "AirPlay".into()))
 }
 
 #[cfg(test)]
@@ -2812,24 +2912,14 @@ mod tests {
                     assert!(view.connecting_ip.is_none());
                 });
 
-                // 4. Verify HAP backoff error formatting & Cancel button dismissal in the PIN dialog
+                // 4. Verify Cancel button dismissal in the PIN dialog
                 let _ = handle.update(cx, |view, _, cx| {
                     view.active_tab = CastTab::Sender;
                     view.pin_prompt_device = Some(dev.clone());
-                    view.pin_error = Some(
-                        view.format_backoff_localized(
-                            "AirPlay M2 returned HAP error [03] (retry after 90s)",
-                        ),
-                    );
+                    view.pin_error = Some(view.tr("Incorrect PIN — please try again."));
                     cx.notify();
                 });
                 draw(cx);
-                let _ = handle.update(cx, |view, _, _| {
-                    assert_eq!(
-                        view.pin_error.as_deref(),
-                        Some("Device is busy — wait ~2 min and try again.")
-                    );
-                });
                 // Click the Cancel button in the modal footer (index 0)
                 dispatch(cx, mouse_down(MouseButton::Left, 274.0, 306.0));
                 dispatch(cx, mouse_up(MouseButton::Left, 274.0, 306.0));
@@ -2840,6 +2930,92 @@ mod tests {
                         .unwrap(),
                     "clicking Cancel button in PIN modal must dismiss dialog"
                 );
+
+                // 5. Real loopback Apple TV returning HAP error [03] (Backoff) MUST NOT
+                //    open the PIN dialog (no PIN is displayed on the TV) and MUST show
+                //    the localized cooldown banner instead.
+                let backoff_listener =
+                    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind backoff mock");
+                let backoff_port = backoff_listener.local_addr().unwrap().port();
+                let backoff_srv = thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    // Connection 1: GET /info -> binary plist with statusFlags 0x644
+                    if let Ok((mut s1, _)) = backoff_listener.accept() {
+                        let mut buf = [0u8; 1024];
+                        let _ = s1.read(&mut buf);
+                        let mut dict = plist::Dictionary::new();
+                        dict.insert(
+                            "deviceid".into(),
+                            plist::Value::String("56:E1:04:5E:A2:82".into()),
+                        );
+                        dict.insert("statusFlags".into(), plist::Value::Integer(0x644u64.into()));
+                        let mut body = Vec::new();
+                        let _ = plist::Value::Dictionary(dict).to_writer_binary(&mut body);
+                        let hdr = format!(
+                            "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s1.write_all(hdr.as_bytes());
+                        let _ = s1.write_all(&body);
+                    }
+                    // Connection 2: POST /pair-pin-start -> 200, POST /pair-setup M1 -> HAP [03] 120s
+                    if let Ok((mut s2, _)) = backoff_listener.accept() {
+                        let mut buf = [0u8; 2048];
+                        let _ = s2.read(&mut buf);
+                        let _ = s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        let _ = s2.read(&mut buf);
+                        let tlv = renku_cast::hap::tlv8_encode(&[
+                            (renku_cast::hap::TLV_STATE, &[0x02]),
+                            (renku_cast::hap::TLV_ERROR, &[0x03]),
+                            (renku_cast::hap::TLV_RETRY_DELAY, &120u16.to_le_bytes()),
+                        ]);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            tlv.len()
+                        );
+                        let _ = s2.write_all(hdr.as_bytes());
+                        let _ = s2.write_all(&tlv);
+                    }
+                });
+
+                let bureau_dev = DiscoveredDevice {
+                    name: "Bureau".into(),
+                    host: "Bureau._airplay._tcp.local".into(),
+                    ip: Ipv4Addr::LOCALHOST,
+                    port: backoff_port,
+                    protocol: CastProtocol::AirPlay,
+                    model: "AppleTV14,1".into(),
+                };
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.devices = vec![bureau_dev];
+                    view.selected_device = Some(0);
+                    view.toggle_device_at(0, cx);
+                });
+                for _ in 0..40 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                    if handle
+                        .update(cx, |v, _, _| v.connecting_ip.is_none())
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+                let _ = backoff_srv.join();
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.pin_prompt_device.is_none(),
+                        "HAP backoff [03] must NOT open PIN modal when TV shows no PIN"
+                    );
+                    assert!(
+                        view.banner.as_ref().is_some_and(|(msg, is_err, _)| {
+                            *is_err && msg == "Device is busy — wait ~2 min and try again."
+                        }),
+                        "expected backoff cooldown error banner, got: {:?}",
+                        view.banner
+                    );
+                });
 
                 passed_win.set(true);
                 cx.update(|cx| cx.quit());

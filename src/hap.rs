@@ -3,7 +3,9 @@
 
 //! Pure-Rust HomeKit Accessory Protocol (HAP) primitives for AirPlay 2:
 //! - TLV8 encoder/decoder with RFC/HAP >255-byte fragmentation
-//! - RFC 5054 3072-bit SRP-6a (SHA-512) transient pairing (`Pair-Setup` M1–M4)
+//! - RFC 5054 3072-bit SRP-6a (SHA-512) Pair-Setup (transient M1–M4 and full M1–M6)
+//! - X25519 + Ed25519 Pair-Verify (M1–M4) client and server
+//! - Private (`0600`) persistent AirPlay pairing credential store
 //! - HKDF-SHA512 session key derivation & ChaCha20-Poly1305 framed RTSP cipher
 
 #![forbid(unsafe_code)]
@@ -11,12 +13,15 @@
 use crate::airplay::constant_time_eq;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use num_bigint::BigUint;
+use renku_kit::os_util::{atomic_write_private, read_bounded_file_nofollow, user_home_dir};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::fs::File;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 // HAP TLV8 tag constants
@@ -30,11 +35,14 @@ pub const TLV_STATE: u8 = 0x06;
 pub const TLV_ERROR: u8 = 0x07;
 pub const TLV_RETRY_DELAY: u8 = 0x08;
 pub const TLV_SIGNATURE: u8 = 0x0A;
+pub const TLV_NAME: u8 = 0x11;
 pub const TLV_FLAGS: u8 = 0x13;
 
 pub const HAP_FLAG_TRANSIENT: u32 = 0x0000_0010;
 pub const HAP_BLOCK_MAX: usize = 1024;
 const SRP_3072_BYTES: usize = 384;
+const MAX_PAIRING_STORE_BYTES: usize = 128 * 1024;
+const MAX_STORED_PAIRINGS: usize = 64;
 
 /// RFC 5054 3072-bit safe prime `N` (used by Apple HAP / AirPlay 2).
 const SRP_3072_N_HEX: &str = concat!(
@@ -405,6 +413,23 @@ impl HapCipher {
         })
     }
 
+    /// Creates a client-side cipher from a 32-byte X25519 Pair-Verify shared secret.
+    pub fn from_pair_verify_secret(shared_secret: &[u8; 32]) -> Result<Self, String> {
+        let hk = Hkdf::<Sha512>::new(Some(b"Control-Salt"), shared_secret);
+        let mut write_key = [0u8; 32];
+        let mut read_key = [0u8; 32];
+        hk.expand(b"Control-Write-Encryption-Key", &mut write_key)
+            .map_err(|_| "HKDF PV client write key expand failed")?;
+        hk.expand(b"Control-Read-Encryption-Key", &mut read_key)
+            .map_err(|_| "HKDF PV client read key expand failed")?;
+        Ok(Self {
+            write_cipher: ChaCha20Poly1305::new((&write_key).into()),
+            read_cipher: ChaCha20Poly1305::new((&read_key).into()),
+            write_nonce: 0,
+            read_nonce: 0,
+        })
+    }
+
     /// Creates a server-side mirror cipher from a 32-byte X25519 Pair-Verify
     /// shared secret (swapped read/write keys for the receiver side).
     pub fn from_pair_verify_secret_server(shared_secret: &[u8; 32]) -> Result<Self, String> {
@@ -490,11 +515,496 @@ impl HapCipher {
     }
 }
 
+/// Long-term Ed25519 credentials produced by full HAP Pair-Setup (M1–M6) and
+/// reused for zero-PIN reconnection via `POST /pair-verify` (M1–M4).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HapCredentials {
+    pub atv_id: Vec<u8>,
+    pub atv_ltpk: [u8; 32],
+    pub client_id: Vec<u8>,
+    pub client_ltsk: [u8; 32],
+}
+
+impl std::fmt::Debug for HapCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HapCredentials")
+            .field("atv_id_len", &self.atv_id.len())
+            .field("client_id_len", &self.client_id.len())
+            .field("client_ltsk", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Encodes `{"name": name}` using Apple's OPACK binary format for HAP M5
+/// (`TLV_NAME = 0x11`).
+pub fn opack_encode_name(name: &str) -> Vec<u8> {
+    let mut end = 0usize;
+    for (idx, ch) in name.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > 255 {
+            break;
+        }
+        end = next;
+    }
+    let bytes = &name.as_bytes()[..end];
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.push(0xE1); // 1-entry dictionary
+    out.push(0x44); // 4-byte UTF-8 key "name"
+    out.extend_from_slice(b"name");
+    if bytes.len() <= 0x20 {
+        out.push(0x40 + bytes.len() as u8);
+    } else {
+        out.push(0x61);
+        out.push(bytes.len() as u8);
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn hkdf_sha512_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<[u8; 32], String> {
+    let hk = Hkdf::<Sha512>::new(Some(salt), ikm);
+    let mut out = [0u8; 32];
+    hk.expand(info, &mut out)
+        .map_err(|_| "HKDF-SHA512 expand failed".to_string())?;
+    Ok(out)
+}
+
+fn verify_ed25519_sig(pub_bytes: &[u8; 32], msg: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "Ed25519 signature must be 64 bytes")?;
+    let vk = VerifyingKey::from_bytes(pub_bytes)
+        .map_err(|_| "invalid Ed25519 public key")?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(msg, &sig)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}
+
+/// Client-side state between sending HAP Pair-Setup M5 and verifying M6.
+pub struct PairSetupM5State {
+    enc_key: [u8; 32],
+    session_key: [u8; 64],
+    client_id: Vec<u8>,
+    client_ltsk: [u8; 32],
+}
+
+impl PairSetupM5State {
+    /// Builds the HAP Pair-Setup M5 TLV payload (`State=0x05`, encrypted `PS-Msg05`)
+    /// signing our long-term Ed25519 identity with the SRP session key `K`.
+    pub fn build(
+        session_key: &[u8; 64],
+        client_id: &[u8],
+        client_ltsk: &[u8; 32],
+        client_name: &str,
+    ) -> Result<(Self, Vec<u8>), String> {
+        if client_id.is_empty() {
+            return Err("Pair-Setup M5 client_id must not be empty".into());
+        }
+        let ios_device_x = hkdf_sha512_32(
+            b"Pair-Setup-Controller-Sign-Salt",
+            session_key,
+            b"Pair-Setup-Controller-Sign-Info",
+        )?;
+        let enc_key = hkdf_sha512_32(
+            b"Pair-Setup-Encrypt-Salt",
+            session_key,
+            b"Pair-Setup-Encrypt-Info",
+        )?;
+        let signing_key = SigningKey::from_bytes(client_ltsk);
+        let client_ltpk = signing_key.verifying_key().to_bytes();
+
+        let mut device_info = Vec::with_capacity(32 + client_id.len() + 32);
+        device_info.extend_from_slice(&ios_device_x);
+        device_info.extend_from_slice(client_id);
+        device_info.extend_from_slice(&client_ltpk);
+        let sig = signing_key.sign(&device_info).to_bytes();
+
+        let opack_name = (!client_name.is_empty()).then(|| opack_encode_name(client_name));
+        let mut sub_items: Vec<(u8, &[u8])> = vec![
+            (TLV_IDENTIFIER, client_id),
+            (TLV_PUBLIC_KEY, &client_ltpk),
+            (TLV_SIGNATURE, &sig),
+        ];
+        if let Some(ref encoded_name) = opack_name {
+            sub_items.push((TLV_NAME, encoded_name));
+        }
+        let sub_tlv = tlv8_encode(&sub_items);
+
+        let nonce_m5: [u8; 12] = [0, 0, 0, 0, b'P', b'S', b'-', b'M', b's', b'g', b'0', b'5'];
+        let encrypted = ChaCha20Poly1305::new((&enc_key).into())
+            .encrypt(Nonce::from_slice(&nonce_m5), sub_tlv.as_slice())
+            .map_err(|_| "Pair-Setup M5 encrypt failed")?;
+
+        let m5 = tlv8_encode(&[(TLV_STATE, &[0x05]), (TLV_ENCRYPTED_DATA, &encrypted)]);
+        Ok((
+            Self {
+                enc_key,
+                session_key: *session_key,
+                client_id: client_id.to_vec(),
+                client_ltsk: *client_ltsk,
+            },
+            m5,
+        ))
+    }
+
+    /// Decrypts and cryptographically verifies HAP Pair-Setup M6 (`PS-Msg06`),
+    /// returning long-term [`HapCredentials`] for subsequent `/pair-verify`.
+    pub fn verify_m6(self, m6_encrypted: &[u8]) -> Result<HapCredentials, String> {
+        let nonce_m6: [u8; 12] = [0, 0, 0, 0, b'P', b'S', b'-', b'M', b's', b'g', b'0', b'6'];
+        let plain = ChaCha20Poly1305::new((&self.enc_key).into())
+            .decrypt(Nonce::from_slice(&nonce_m6), m6_encrypted)
+            .map_err(|_| "Pair-Setup M6 decrypt/auth failed")?;
+        let sub_tlvs = tlv8_decode(&plain)?;
+        let atv_id = tlv8_find(&sub_tlvs, TLV_IDENTIFIER)
+            .filter(|v| !v.is_empty())
+            .ok_or("Pair-Setup M6 missing accessory identifier")?
+            .to_vec();
+        let atv_ltpk_slice =
+            tlv8_find(&sub_tlvs, TLV_PUBLIC_KEY).ok_or("Pair-Setup M6 missing accessory public key")?;
+        let atv_ltpk: [u8; 32] = atv_ltpk_slice
+            .try_into()
+            .map_err(|_| "Pair-Setup M6 accessory public key must be 32 bytes")?;
+        let atv_sig =
+            tlv8_find(&sub_tlvs, TLV_SIGNATURE).ok_or("Pair-Setup M6 missing accessory signature")?;
+
+        let accessory_x = hkdf_sha512_32(
+            b"Pair-Setup-Accessory-Sign-Salt",
+            &self.session_key,
+            b"Pair-Setup-Accessory-Sign-Info",
+        )?;
+        let mut accessory_info = Vec::with_capacity(32 + atv_id.len() + 32);
+        accessory_info.extend_from_slice(&accessory_x);
+        accessory_info.extend_from_slice(&atv_id);
+        accessory_info.extend_from_slice(&atv_ltpk);
+        verify_ed25519_sig(&atv_ltpk, &accessory_info, atv_sig)?;
+
+        Ok(HapCredentials {
+            atv_id,
+            atv_ltpk,
+            client_id: self.client_id,
+            client_ltsk: self.client_ltsk,
+        })
+    }
+}
+
+/// Verified server-side HAP Pair-Setup M5→M6 output.
+pub struct PairSetupM5Result {
+    pub m6_tlv: Vec<u8>,
+    pub client_id: Vec<u8>,
+    pub client_ltpk: [u8; 32],
+}
+
+/// Server-side HAP Pair-Setup M5→M6 verification and accessory identity response.
+pub fn handle_pair_setup_m5_server(
+    session_key: &[u8; 64],
+    server_id: &str,
+    server_ed25519_seed: &[u8; 32],
+    m5_encrypted: &[u8],
+) -> Result<PairSetupM5Result, String> {
+    let enc_key = hkdf_sha512_32(
+        b"Pair-Setup-Encrypt-Salt",
+        session_key,
+        b"Pair-Setup-Encrypt-Info",
+    )?;
+    let nonce_m5: [u8; 12] = [0, 0, 0, 0, b'P', b'S', b'-', b'M', b's', b'g', b'0', b'5'];
+    let plain = ChaCha20Poly1305::new((&enc_key).into())
+        .decrypt(Nonce::from_slice(&nonce_m5), m5_encrypted)
+        .map_err(|_| "Pair-Setup M5 decrypt/auth failed")?;
+    let sub_tlvs = tlv8_decode(&plain)?;
+    let client_id = tlv8_find(&sub_tlvs, TLV_IDENTIFIER)
+        .filter(|v| !v.is_empty())
+        .ok_or("Pair-Setup M5 missing controller identifier")?
+        .to_vec();
+    let client_ltpk: [u8; 32] = tlv8_find(&sub_tlvs, TLV_PUBLIC_KEY)
+        .ok_or("Pair-Setup M5 missing controller public key")?
+        .try_into()
+        .map_err(|_| "Pair-Setup M5 controller public key must be 32 bytes")?;
+    let client_sig =
+        tlv8_find(&sub_tlvs, TLV_SIGNATURE).ok_or("Pair-Setup M5 missing controller signature")?;
+
+    let ios_device_x = hkdf_sha512_32(
+        b"Pair-Setup-Controller-Sign-Salt",
+        session_key,
+        b"Pair-Setup-Controller-Sign-Info",
+    )?;
+    let mut device_info = Vec::with_capacity(32 + client_id.len() + 32);
+    device_info.extend_from_slice(&ios_device_x);
+    device_info.extend_from_slice(&client_id);
+    device_info.extend_from_slice(&client_ltpk);
+    verify_ed25519_sig(&client_ltpk, &device_info, client_sig)?;
+
+    let accessory_x = hkdf_sha512_32(
+        b"Pair-Setup-Accessory-Sign-Salt",
+        session_key,
+        b"Pair-Setup-Accessory-Sign-Info",
+    )?;
+    let signing_key = SigningKey::from_bytes(server_ed25519_seed);
+    let server_ltpk = signing_key.verifying_key().to_bytes();
+    let mut accessory_info = Vec::with_capacity(32 + server_id.len() + 32);
+    accessory_info.extend_from_slice(&accessory_x);
+    accessory_info.extend_from_slice(server_id.as_bytes());
+    accessory_info.extend_from_slice(&server_ltpk);
+    let server_sig = signing_key.sign(&accessory_info).to_bytes();
+
+    let sub_m6 = tlv8_encode(&[
+        (TLV_IDENTIFIER, server_id.as_bytes()),
+        (TLV_PUBLIC_KEY, &server_ltpk),
+        (TLV_SIGNATURE, &server_sig),
+    ]);
+    let nonce_m6: [u8; 12] = [0, 0, 0, 0, b'P', b'S', b'-', b'M', b's', b'g', b'0', b'6'];
+    let encrypted_m6 = ChaCha20Poly1305::new((&enc_key).into())
+        .encrypt(Nonce::from_slice(&nonce_m6), sub_m6.as_slice())
+        .map_err(|_| "Pair-Setup M6 encrypt failed")?;
+    let m6_tlv = tlv8_encode(&[(TLV_STATE, &[0x06]), (TLV_ENCRYPTED_DATA, &encrypted_m6)]);
+    Ok(PairSetupM5Result {
+        m6_tlv,
+        client_id,
+        client_ltpk,
+    })
+}
+
+/// Client-side HAP `/pair-verify` (M1–M4) using X25519 DH + Ed25519 mutual
+/// identity authentication against persisted [`HapCredentials`].
+pub struct PairVerifyClient {
+    client_secret: X25519Secret,
+    client_pub: [u8; 32],
+}
+
+impl PairVerifyClient {
+    pub fn start_m1() -> Result<(Self, Vec<u8>), String> {
+        let priv_bytes: [u8; 32] = csprng_bytes()?;
+        let client_secret = X25519Secret::from(priv_bytes);
+        let client_pub = *X25519PublicKey::from(&client_secret).as_bytes();
+        let m1 = tlv8_encode(&[(TLV_STATE, &[0x01]), (TLV_PUBLIC_KEY, &client_pub)]);
+        Ok((
+            Self {
+                client_secret,
+                client_pub,
+            },
+            m1,
+        ))
+    }
+
+    /// Processes server M2 (`server_pub`, `m2_encrypted`), verifies the server's
+    /// Ed25519 signature against `creds.atv_ltpk`, and builds M3 (`PV-Msg03`).
+    /// Returns `(shared_secret, m3_tlv)`.
+    pub fn process_m2_build_m3(
+        self,
+        creds: &HapCredentials,
+        server_pub: &[u8],
+        m2_encrypted: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
+        let server_pub_arr: [u8; 32] = server_pub
+            .try_into()
+            .map_err(|_| "Pair-Verify M2 public key must be 32 bytes")?;
+        if server_pub_arr.iter().all(|&b| b == 0) {
+            return Err("Pair-Verify M2 rejected all-zero X25519 key".into());
+        }
+        let shared = self
+            .client_secret
+            .diffie_hellman(&X25519PublicKey::from(server_pub_arr));
+        if !shared.was_contributory() {
+            return Err("Pair-Verify M2 rejected non-contributory X25519 key".into());
+        }
+        let shared_secret = *shared.as_bytes();
+        let pv_key = hkdf_sha512_32(
+            b"Pair-Verify-Encrypt-Salt",
+            &shared_secret,
+            b"Pair-Verify-Encrypt-Info",
+        )?;
+        let pv_cipher = ChaCha20Poly1305::new((&pv_key).into());
+
+        let nonce_m2: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'2'];
+        let plain_m2 = pv_cipher
+            .decrypt(Nonce::from_slice(&nonce_m2), m2_encrypted)
+            .map_err(|_| "Pair-Verify M2 decrypt/auth failed")?;
+        let sub_m2 = tlv8_decode(&plain_m2)?;
+        let atv_id =
+            tlv8_find(&sub_m2, TLV_IDENTIFIER).ok_or("Pair-Verify M2 missing identifier")?;
+        let atv_sig =
+            tlv8_find(&sub_m2, TLV_SIGNATURE).ok_or("Pair-Verify M2 missing signature")?;
+        if !constant_time_eq(atv_id, &creds.atv_id) {
+            return Err("Pair-Verify M2 accessory identifier mismatch".into());
+        }
+
+        let mut server_info = Vec::with_capacity(64 + atv_id.len());
+        server_info.extend_from_slice(&server_pub_arr);
+        server_info.extend_from_slice(atv_id);
+        server_info.extend_from_slice(&self.client_pub);
+        verify_ed25519_sig(&creds.atv_ltpk, &server_info, atv_sig)?;
+
+        let mut client_info = Vec::with_capacity(64 + creds.client_id.len());
+        client_info.extend_from_slice(&self.client_pub);
+        client_info.extend_from_slice(&creds.client_id);
+        client_info.extend_from_slice(&server_pub_arr);
+        let client_sig = SigningKey::from_bytes(&creds.client_ltsk)
+            .sign(&client_info)
+            .to_bytes();
+
+        let sub_m3 = tlv8_encode(&[
+            (TLV_IDENTIFIER, &creds.client_id),
+            (TLV_SIGNATURE, &client_sig),
+        ]);
+        let nonce_m3: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'3'];
+        let enc_m3 = pv_cipher
+            .encrypt(Nonce::from_slice(&nonce_m3), sub_m3.as_slice())
+            .map_err(|_| "Pair-Verify M3 encrypt failed")?;
+        let m3 = tlv8_encode(&[(TLV_STATE, &[0x03]), (TLV_ENCRYPTED_DATA, &enc_m3)]);
+        Ok((shared_secret, m3))
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("odd-length hex string".into());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).map_err(|_| "non-UTF-8 hex")?;
+        let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit")?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPairingEntry {
+    device_key: String,
+    atv_id_hex: String,
+    atv_ltpk_hex: String,
+    client_id_hex: String,
+    client_ltsk_hex: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct StoredPairingFile {
+    version: u32,
+    entries: Vec<StoredPairingEntry>,
+}
+
+/// Private (`0600`) persistent store of AirPlay 2 HAP pairing credentials so
+/// previously paired Apple TVs reconnect via `/pair-verify` without re-prompting
+/// for a 4-digit on-screen PIN.
+pub struct AirPlayPairingStore;
+
+impl AirPlayPairingStore {
+    pub fn default_path() -> PathBuf {
+        #[cfg(target_os = "haiku")]
+        {
+            user_home_dir("/boot/home")
+                .join("config/settings/RenkuCast/airplay_pairings.json")
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            user_home_dir("/tmp").join(".config/renku-cast/airplay_pairings.json")
+        }
+    }
+
+    fn normalize_key(device_key: &str) -> String {
+        device_key.trim().to_ascii_lowercase()
+    }
+
+    fn read_file(path: &Path) -> StoredPairingFile {
+        let Ok(raw) = read_bounded_file_nofollow(path, MAX_PAIRING_STORE_BYTES) else {
+            return StoredPairingFile {
+                version: 1,
+                entries: Vec::new(),
+            };
+        };
+        serde_json::from_str(&raw).unwrap_or(StoredPairingFile {
+            version: 1,
+            entries: Vec::new(),
+        })
+    }
+
+    pub fn load_from(path: &Path, device_key: &str) -> Option<HapCredentials> {
+        let key = Self::normalize_key(device_key);
+        if key.is_empty() {
+            return None;
+        }
+        let file = Self::read_file(path);
+        let entry = file.entries.into_iter().find(|e| e.device_key == key)?;
+        let atv_id = hex_decode(&entry.atv_id_hex).ok()?;
+        let atv_ltpk: [u8; 32] = hex_decode(&entry.atv_ltpk_hex).ok()?.try_into().ok()?;
+        let client_id = hex_decode(&entry.client_id_hex).ok()?;
+        let client_ltsk: [u8; 32] = hex_decode(&entry.client_ltsk_hex).ok()?.try_into().ok()?;
+        Some(HapCredentials {
+            atv_id,
+            atv_ltpk,
+            client_id,
+            client_ltsk,
+        })
+    }
+
+    pub fn save_to(path: &Path, device_key: &str, creds: &HapCredentials) -> Result<(), String> {
+        let key = Self::normalize_key(device_key);
+        if key.is_empty() {
+            return Err("empty AirPlay device key".into());
+        }
+        let mut file = Self::read_file(path);
+        file.version = 1;
+        file.entries.retain(|e| e.device_key != key);
+        file.entries.push(StoredPairingEntry {
+            device_key: key,
+            atv_id_hex: hex_encode(&creds.atv_id),
+            atv_ltpk_hex: hex_encode(&creds.atv_ltpk),
+            client_id_hex: hex_encode(&creds.client_id),
+            client_ltsk_hex: hex_encode(&creds.client_ltsk),
+        });
+        if file.entries.len() > MAX_STORED_PAIRINGS {
+            let drain_count = file.entries.len() - MAX_STORED_PAIRINGS;
+            file.entries.drain(0..drain_count);
+        }
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|e| format!("serialize AirPlay pairings failed: {e}"))?;
+        atomic_write_private(path, &json)
+    }
+
+    pub fn remove_from(path: &Path, device_key: &str) -> Result<(), String> {
+        let key = Self::normalize_key(device_key);
+        if key.is_empty() || !path.exists() {
+            return Ok(());
+        }
+        let mut file = Self::read_file(path);
+        let prev_len = file.entries.len();
+        file.entries.retain(|e| e.device_key != key);
+        if file.entries.len() == prev_len {
+            return Ok(());
+        }
+        let json = serde_json::to_vec_pretty(&file)
+            .map_err(|e| format!("serialize AirPlay pairings failed: {e}"))?;
+        atomic_write_private(path, &json)
+    }
+
+    pub fn load(device_key: &str) -> Option<HapCredentials> {
+        Self::load_from(&Self::default_path(), device_key)
+    }
+
+    pub fn save(device_key: &str, creds: &HapCredentials) -> Result<(), String> {
+        Self::save_to(&Self::default_path(), device_key, creds)
+    }
+
+    pub fn remove(device_key: &str) -> Result<(), String> {
+        Self::remove_from(&Self::default_path(), device_key)
+    }
+}
+
 /// Server-side HAP `/pair-verify` (M1–M4) using X25519 Diffie-Hellman + Ed25519
 /// server identity signature + ChaCha20-Poly1305 sub-TLV encryption.
 pub struct PairVerifyServer {
     shared_secret: [u8; 32],
     encrypt_key: [u8; 32],
+    server_pub: [u8; 32],
+    client_pub: [u8; 32],
 }
 
 impl PairVerifyServer {
@@ -551,35 +1061,56 @@ impl PairVerifyServer {
             Self {
                 shared_secret,
                 encrypt_key,
+                server_pub: *s_pub.as_bytes(),
+                client_pub: client_pub_arr,
             },
             m2,
         ))
     }
 
-    /// Completes HAP `/pair-verify` M3→M4 and derives the encrypted `HapCipher`.
-    ///
-    /// # Security
-    /// This server accepts unauthenticated LAN peers (verifying X25519 DH +
-    /// ChaCha20-Poly1305 authentication and Ed25519 signature framing, without a
-    /// persistent paired-client key registry). Callers MUST only invoke this in
-    /// `ReceiverMode::CurrentNetwork`; `ReceiverMode::AskFirst` MUST reject
-    /// `/pair-verify` and require PIN-authenticated `/pair-setup` instead.
-    pub fn finish(self, m3_encrypted: &[u8]) -> Result<(Vec<u8>, HapCipher), String> {
+    /// Completes HAP `/pair-verify` M3→M4 with optional paired-client Ed25519
+    /// verification. When `require_paired` is `true`, unknown clients are
+    /// rejected; whenever `lookup_ltpk` returns a known public key, the M3
+    /// Ed25519 signature over `client_pub || client_id || server_pub` is verified.
+    pub fn finish_with_lookup<F>(
+        self,
+        m3_encrypted: &[u8],
+        require_paired: bool,
+        lookup_ltpk: F,
+    ) -> Result<(Vec<u8>, HapCipher), String>
+    where
+        F: FnOnce(&[u8]) -> Option<[u8; 32]>,
+    {
         let pv_cipher = ChaCha20Poly1305::new((&self.encrypt_key).into());
         let nonce_m3: [u8; 12] = [0, 0, 0, 0, b'P', b'V', b'-', b'M', b's', b'g', b'0', b'3'];
         let plain = pv_cipher
             .decrypt(Nonce::from_slice(&nonce_m3), m3_encrypted)
             .map_err(|_| "Pair-Verify M3 decrypt/auth failed")?;
         let sub_tlvs = tlv8_decode(&plain)?;
-        let _client_id =
+        let client_id =
             tlv8_find(&sub_tlvs, TLV_IDENTIFIER).ok_or("Pair-Verify M3 missing identifier")?;
         let sig = tlv8_find(&sub_tlvs, TLV_SIGNATURE).ok_or("Pair-Verify M3 missing signature")?;
         if sig.len() != 64 {
             return Err("Pair-Verify M3 invalid Ed25519 signature length".into());
         }
+        if let Some(client_ltpk) = lookup_ltpk(client_id) {
+            let mut client_info = Vec::with_capacity(64 + client_id.len());
+            client_info.extend_from_slice(&self.client_pub);
+            client_info.extend_from_slice(client_id);
+            client_info.extend_from_slice(&self.server_pub);
+            verify_ed25519_sig(&client_ltpk, &client_info, sig)?;
+        } else if require_paired {
+            return Err("Pair-Verify M3 rejected unpaired client".into());
+        }
         let cipher = HapCipher::from_pair_verify_secret_server(&self.shared_secret)?;
         let m4 = tlv8_encode(&[(TLV_STATE, &[0x04])]);
         Ok((m4, cipher))
+    }
+
+    /// Completes HAP `/pair-verify` M3→M4 without requiring a previously paired
+    /// key entry (for `ReceiverMode::CurrentNetwork` compatibility).
+    pub fn finish(self, m3_encrypted: &[u8]) -> Result<(Vec<u8>, HapCipher), String> {
+        self.finish_with_lookup(m3_encrypted, false, |_| None)
     }
 }
 
@@ -722,5 +1253,125 @@ mod tests {
         let (m4, _cipher) = pv.finish(&ct_m3).unwrap();
         let m4_tlvs = tlv8_decode(&m4).unwrap();
         assert_eq!(tlv8_find(&m4_tlvs, TLV_STATE), Some(&[4u8][..]));
+    }
+
+    #[test]
+    fn opack_name_and_pair_setup_m5_m6_and_pair_verify_client_server_roundtrip() {
+        assert_eq!(
+            opack_encode_name("RenkuOS"),
+            vec![0xE1, 0x44, b'n', b'a', b'm', b'e', 0x47, b'R', b'e', b'n', b'k', b'u', b'O', b'S']
+        );
+
+        let session_key = [0x99u8; 64];
+        let server_seed = [0x55u8; 32];
+        let client_ltsk = [0x22u8; 32];
+        let client_id = b"11111111-2222-4333-8444-555555555555";
+        let server_id = "56:E1:04:5E:A2:82";
+
+        let (m5_state, m5_raw) =
+            PairSetupM5State::build(&session_key, client_id, &client_ltsk, "RenkuOS").unwrap();
+        let m5_tlvs = tlv8_decode(&m5_raw).unwrap();
+        assert_eq!(tlv8_find(&m5_tlvs, TLV_STATE), Some(&[5u8][..]));
+        let enc_m5 = tlv8_find(&m5_tlvs, TLV_ENCRYPTED_DATA).unwrap();
+
+        let m5_res =
+            handle_pair_setup_m5_server(&session_key, server_id, &server_seed, enc_m5).unwrap();
+        let (m6_raw, peer_id, peer_ltpk) = (m5_res.m6_tlv, m5_res.client_id, m5_res.client_ltpk);
+        assert_eq!(peer_id, client_id);
+        assert_eq!(peer_ltpk, ed25519_public_key(&client_ltsk));
+
+        let m6_tlvs = tlv8_decode(&m6_raw).unwrap();
+        let enc_m6 = tlv8_find(&m6_tlvs, TLV_ENCRYPTED_DATA).unwrap();
+        let creds = m5_state.verify_m6(enc_m6).unwrap();
+        assert_eq!(creds.atv_id, server_id.as_bytes());
+        assert_eq!(creds.atv_ltpk, ed25519_public_key(&server_seed));
+        assert!(format!("{creds:?}").contains("<redacted>"));
+
+        // Pair-Verify client <-> server with strict paired-key check
+        let (pv_cli, m1_raw) = PairVerifyClient::start_m1().unwrap();
+        let m1_tlvs = tlv8_decode(&m1_raw).unwrap();
+        let (pv_srv, m2_raw) = PairVerifyServer::start(
+            server_id,
+            &server_seed,
+            tlv8_find(&m1_tlvs, TLV_PUBLIC_KEY).unwrap(),
+        )
+        .unwrap();
+        let m2_tlvs = tlv8_decode(&m2_raw).unwrap();
+        let (shared, m3_raw) = pv_cli
+            .process_m2_build_m3(
+                &creds,
+                tlv8_find(&m2_tlvs, TLV_PUBLIC_KEY).unwrap(),
+                tlv8_find(&m2_tlvs, TLV_ENCRYPTED_DATA).unwrap(),
+            )
+            .unwrap();
+        let m3_tlvs = tlv8_decode(&m3_raw).unwrap();
+        let (m4_raw, mut srv_cipher) = pv_srv
+            .finish_with_lookup(
+                tlv8_find(&m3_tlvs, TLV_ENCRYPTED_DATA).unwrap(),
+                true,
+                |id| (id == peer_id.as_slice()).then_some(peer_ltpk),
+            )
+            .unwrap();
+        assert_eq!(
+            tlv8_find(&tlv8_decode(&m4_raw).unwrap(), TLV_STATE),
+            Some(&[4u8][..])
+        );
+
+        let mut cli_cipher = HapCipher::from_pair_verify_secret(&shared).unwrap();
+        let wire = cli_cipher.encrypt_blocks(b"OPTIONS * RTSP/1.0\r\n\r\n").unwrap();
+        assert_eq!(
+            srv_cipher.decrypt_blocks(&wire).unwrap(),
+            b"OPTIONS * RTSP/1.0\r\n\r\n"
+        );
+
+        // Unpaired client must be rejected when require_paired=true
+        let (pv_cli2, m1_raw2) = PairVerifyClient::start_m1().unwrap();
+        let (pv_srv2, m2_raw2) = PairVerifyServer::start(
+            server_id,
+            &server_seed,
+            tlv8_find(&tlv8_decode(&m1_raw2).unwrap(), TLV_PUBLIC_KEY).unwrap(),
+        )
+        .unwrap();
+        let m2_tlvs2 = tlv8_decode(&m2_raw2).unwrap();
+        let (_, m3_raw2) = pv_cli2
+            .process_m2_build_m3(
+                &creds,
+                tlv8_find(&m2_tlvs2, TLV_PUBLIC_KEY).unwrap(),
+                tlv8_find(&m2_tlvs2, TLV_ENCRYPTED_DATA).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            pv_srv2
+                .finish_with_lookup(
+                    tlv8_find(&tlv8_decode(&m3_raw2).unwrap(), TLV_ENCRYPTED_DATA).unwrap(),
+                    true,
+                    |_| None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pairing_store_saves_loads_and_removes_privately() {
+        let dir = std::env::temp_dir().join(format!("renku-cast-pair-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("airplay_pairings.json");
+        let creds = HapCredentials {
+            atv_id: b"56:E1:04:5E:A2:82".to_vec(),
+            atv_ltpk: [0xAB; 32],
+            client_id: b"client-uuid".to_vec(),
+            client_ltsk: [0xCD; 32],
+        };
+        AirPlayPairingStore::save_to(&path, "56:E1:04:5E:A2:82", &creds).unwrap();
+        assert_eq!(
+            AirPlayPairingStore::load_from(&path, "56:e1:04:5e:a2:82"),
+            Some(creds)
+        );
+        AirPlayPairingStore::remove_from(&path, "56:E1:04:5E:A2:82").unwrap();
+        assert_eq!(
+            AirPlayPairingStore::load_from(&path, "56:e1:04:5e:a2:82"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

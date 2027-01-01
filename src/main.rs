@@ -255,15 +255,15 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let mut client = match pending.finish_with_pin(&pin) {
-            Ok(c) => c,
+        let (mut client, creds) = match pending.finish_with_pin_and_creds(&pin) {
+            Ok(v) => v,
             Err(e) => {
-                eprintln!("[ERROR] finish_with_pin failed: {e}");
+                eprintln!("[ERROR] finish_with_pin_and_creds failed: {e}");
                 return ExitCode::FAILURE;
             }
         };
         println!(
-            "[OK] PIN pairing succeeded on {ip}:{port} (encrypted={})",
+            "[OK] PIN pairing (M1-M6 + Pair-Verify) succeeded on {ip}:{port} (encrypted={})",
             client.is_encrypted()
         );
         if let Err(e) = client.send_options() {
@@ -283,7 +283,20 @@ fn main() -> ExitCode {
             eprintln!("[ERROR] encrypted POST /stop failed: {e}");
             return ExitCode::FAILURE;
         }
-        println!("[OK] Encrypted OPTIONS + photo + play + stop succeeded");
+        drop(client);
+        // Also verify zero-PIN reconnect using the persisted HapCredentials via POST /pair-verify
+        let mut reconnected = match AirPlayClient::connect_hap_verify(ip, port, &creds) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ERROR] zero-PIN connect_hap_verify failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = reconnected.send_options() {
+            eprintln!("[ERROR] reconnected OPTIONS failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("[OK] Encrypted OPTIONS + photo + play + stop + zero-PIN Pair-Verify reconnect succeeded");
         return ExitCode::SUCCESS;
     }
 

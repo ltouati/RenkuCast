@@ -1,14 +1,19 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust AirPlay 2 RTSP client with HAP Transient Pairing (`X-Apple-HKP: 3`)
-//! and encrypted ChaCha20-Poly1305 control channel.
+//! Pure-Rust AirPlay 2 RTSP/HTTP client with:
+//! - Full interactive HAP Pair-Setup (`POST /pair-pin-start` + `X-Apple-Client-Name`
+//!   + M1–M6 SRP-6a/Ed25519) for Apple TV / tvOS 27 PIN pairing
+//! - HAP Pair-Verify (`POST /pair-verify` M1–M4 X25519/Ed25519) for zero-PIN reconnects
+//! - HAP Transient Pairing (`Flags=0x10`, M1–M4) for open PIN-less receivers
+//! - Encrypted ChaCha20-Poly1305 control channel
 
 #![forbid(unsafe_code)]
 
 use crate::airplay::RtspRequest;
 use crate::hap::{
-    HAP_FLAG_TRANSIENT, HapCipher, TLV_ERROR, TLV_FLAGS, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
+    HAP_FLAG_TRANSIENT, HapCipher, HapCredentials, PairSetupM5State, PairVerifyClient,
+    TLV_ENCRYPTED_DATA, TLV_ERROR, TLV_FLAGS, TLV_METHOD, TLV_PROOF, TLV_PUBLIC_KEY,
     TLV_RETRY_DELAY, TLV_SALT, TLV_STATE, csprng_bytes, srp_client_step, tlv8_decode, tlv8_encode,
     tlv8_find, verify_srp_server_proof,
 };
@@ -21,6 +26,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const PENDING_HAP_TTL: Duration = Duration::from_secs(90);
 const MAX_RTSP_RESP_BYTES: usize = 64 * 1024;
+pub const DEFAULT_CLIENT_NAME: &str = "RenkuOS";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AirPlayDeviceInfo {
+    pub device_id: Option<String>,
+    pub status_flags: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct RtspResponse {
@@ -51,20 +63,36 @@ fn generate_uuid_v4() -> String {
     )
 }
 
-/// Open AirPlay 2 HAP Pair-Setup session after M1→M2, held alive while the user
-/// reads the 4-digit PIN displayed on the Apple TV screen so M3 completes on the
-/// exact same TCP session and SRP salt/key pair.
+/// Open AirPlay 2 HAP Pair-Setup session after `/pair-pin-start` + M1→M2, held
+/// alive while the user reads the 4-digit PIN displayed on the Apple TV screen
+/// so M3→M4 and M5→M6 complete on the exact same TCP session and SRP salt/key pair.
 pub struct PendingHapPairing {
     client: AirPlayClient,
     salt: Vec<u8>,
     server_b: Vec<u8>,
+    client_name: String,
     created_at: Instant,
 }
 
+fn hap_pairing_headers(client_name: &str) -> [(&'static str, &str); 5] {
+    [
+        ("User-Agent", "AirPlay/320.20"),
+        ("Connection", "keep-alive"),
+        ("Content-Type", "application/octet-stream"),
+        ("X-Apple-HKP", "3"),
+        ("X-Apple-Client-Name", client_name),
+    ]
+}
+
 impl PendingHapPairing {
-    /// Completes HAP Pair-Setup M3→M4 using the user-entered 4-digit `pin` and
-    /// upgrades the connection to an encrypted `HapCipher` RTSP channel.
-    pub fn finish_with_pin(mut self, pin: &str) -> Result<AirPlayClient, String> {
+    /// Completes full non-transient HAP Pair-Setup (M3→M4 + M5→M6 Ed25519
+    /// identity exchange) using the user-entered 4-digit `pin`, then establishes
+    /// an encrypted RTSP/HTTP channel via `POST /pair-verify` (M1–M4) and returns
+    /// both the ready [`AirPlayClient`] and persistable [`HapCredentials`].
+    pub fn finish_with_pin_and_creds(
+        mut self,
+        pin: &str,
+    ) -> Result<(AirPlayClient, HapCredentials), String> {
         if self.created_at.elapsed() > PENDING_HAP_TTL {
             return Err("AirPlay PIN session expired".into());
         }
@@ -77,6 +105,7 @@ impl PendingHapPairing {
             effective_pin,
             &priv_a,
         )?;
+        let hdrs = hap_pairing_headers(&self.client_name);
 
         // M3: State=3, PublicKey=A, Proof=M1
         let m3_body = tlv8_encode(&[
@@ -84,15 +113,9 @@ impl PendingHapPairing {
             (TLV_PUBLIC_KEY, &srp.public_a),
             (TLV_PROOF, &srp.proof_m1),
         ]);
-        let m4 = self.client.send_raw_rtsp(
-            "POST",
-            "/pair-setup",
-            &[
-                ("Content-Type", "application/octet-stream"),
-                ("X-Apple-HKP", "3"),
-            ],
-            &m3_body,
-        )?;
+        let m4 = self
+            .client
+            .send_raw_wire("HTTP/1.1", "POST", "/pair-setup", &hdrs, &m3_body)?;
         if m4.status_code != 200 {
             return Err(format!("AirPlay /pair-setup M3 failed: {}", m4.status_line));
         }
@@ -109,8 +132,41 @@ impl PendingHapPairing {
             return Err("AirPlay M4 server proof verification failed".into());
         }
 
-        self.client.cipher = Some(HapCipher::from_srp_session_key(&srp.session_key)?);
-        Ok(self.client)
+        // M5: State=5, EncryptedData=PS-Msg05 (controller Ed25519 identity + OPACK name)
+        let client_id = generate_uuid_v4().into_bytes();
+        let client_ltsk: [u8; 32] = csprng_bytes()?;
+        let (m5_state, m5_body) =
+            PairSetupM5State::build(&srp.session_key, &client_id, &client_ltsk, &self.client_name)?;
+        let m6 = self
+            .client
+            .send_raw_wire("HTTP/1.1", "POST", "/pair-setup", &hdrs, &m5_body)?;
+        if m6.status_code != 200 {
+            return Err(format!("AirPlay /pair-setup M5 failed: {}", m6.status_line));
+        }
+        let m6_tlv = tlv8_decode(&m6.body)?;
+        if let Some(err_msg) = format_hap_tlv_error("M6", &m6_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m6_tlv, TLV_STATE) != Some(&[0x06][..]) {
+            return Err("AirPlay M6 returned unexpected TLV state".into());
+        }
+        let m6_enc = tlv8_find(&m6_tlv, TLV_ENCRYPTED_DATA)
+            .ok_or("AirPlay M6 missing encrypted identity payload")?;
+        let creds = m5_state.verify_m6(m6_enc)?;
+
+        // Close the Pair-Setup connection and open an authenticated encrypted
+        // session via POST /pair-verify (M1-M4).
+        let peer_ip = self.client.peer_ip;
+        let peer_port = self.client.peer_port;
+        drop(self.client);
+        let verified = AirPlayClient::connect_hap_verify(peer_ip, peer_port, &creds)?;
+        Ok((verified, creds))
+    }
+
+    /// Completes interactive HAP PIN pairing (M3→M6 + `/pair-verify`) and
+    /// returns the encrypted [`AirPlayClient`].
+    pub fn finish_with_pin(self, pin: &str) -> Result<AirPlayClient, String> {
+        self.finish_with_pin_and_creds(pin).map(|(client, _)| client)
     }
 }
 
@@ -124,22 +180,39 @@ impl AirPlayClient {
         (flags & (0x0008 | 0x0080 | 0x0200)) != 0
     }
 
+    /// Probes `GET /info` and extracts the receiver's `deviceid`/`deviceID`
+    /// and `statusFlags` from its Apple binary plist.
+    pub fn probe_device_info(ip: Ipv4Addr, port: u16) -> Option<AirPlayDeviceInfo> {
+        let resp = Self::probe_info(ip, port).ok()?;
+        if resp.status_code != 200 {
+            return None;
+        }
+        let plist::Value::Dictionary(dict) = plist::from_bytes(&resp.body).ok()? else {
+            return None;
+        };
+        let device_id = dict
+            .get("deviceid")
+            .or_else(|| dict.get("deviceID"))
+            .and_then(|v| v.as_string())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let status_flags = dict
+            .get("statusFlags")
+            .and_then(|v| v.as_unsigned_integer())
+            .unwrap_or(0);
+        Some(AirPlayDeviceInfo {
+            device_id,
+            status_flags,
+        })
+    }
+
     /// Probes `GET /info` and returns `true` if the target advertises PIN /
     /// one-time pairing so senders can open the PIN dialog cleanly on the first
     /// `M1→M2` exchange without triggering Apple TV's `HAP error [03]` backoff.
     pub fn info_requires_pin(ip: Ipv4Addr, port: u16) -> bool {
-        let Ok(resp) = Self::probe_info(ip, port) else {
-            return false;
-        };
-        if resp.status_code != 200 {
-            return false;
-        }
-        let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&resp.body) else {
-            return false;
-        };
-        dict.get("statusFlags")
-            .and_then(|v| v.as_unsigned_integer())
-            .is_some_and(Self::status_flags_require_pin)
+        Self::probe_device_info(ip, port)
+            .is_some_and(|info| Self::status_flags_require_pin(info.status_flags))
     }
 
     /// Probes `GET /info RTSP/1.0` on a LAN AirPlay receiver.
@@ -166,9 +239,13 @@ impl AirPlayClient {
         read_rtsp_response_with_timeout(&mut stream, &mut buf, timeout)
     }
 
-    /// Starts HAP Transient Pairing (M1→M2) and holds the TCP session open so an
-    /// Apple TV displaying a 4-digit on-screen PIN keeps that exact PIN active
-    /// until [`PendingHapPairing::finish_with_pin`] sends M3.
+    /// Starts full non-transient AirPlay 2 interactive PIN pairing:
+    /// 1. Sends `POST /pair-pin-start HTTP/1.1` with `X-Apple-Client-Name: RenkuOS`
+    ///    so tvOS 27+ displays the 4-digit on-screen PIN modal (without this
+    ///    header, tvOS 27 suppresses the PIN UI).
+    /// 2. Sends `POST /pair-setup HTTP/1.1` M1 (`Method=0x00, State=0x01`, without
+    ///    `HAP_FLAG_TRANSIENT`) and holds the TCP session open until
+    ///    [`PendingHapPairing::finish_with_pin_and_creds`] completes M3–M6.
     pub fn begin_hap_pin_pairing(ip: Ipv4Addr, port: u16) -> Result<PendingHapPairing, String> {
         if !is_lan_ipv4(ip) {
             return Err("refused: target IP is not on a private LAN".into());
@@ -183,23 +260,21 @@ impl AirPlayClient {
             peer_ip: ip,
             peer_port: port,
         };
+        let hdrs = hap_pairing_headers(DEFAULT_CLIENT_NAME);
 
-        // M1: Method=0 (Pair-Setup), State=1, Flags=Transient (0x10)
-        let flags_le = HAP_FLAG_TRANSIENT.to_le_bytes();
-        let m1_body = tlv8_encode(&[
-            (TLV_METHOD, &[0x00]),
-            (TLV_STATE, &[0x01]),
-            (TLV_FLAGS, &flags_le),
-        ]);
-        let m2 = client.send_raw_rtsp(
-            "POST",
-            "/pair-setup",
-            &[
-                ("Content-Type", "application/octet-stream"),
-                ("X-Apple-HKP", "3"),
-            ],
-            &m1_body,
-        )?;
+        // Trigger on-screen PIN presentation on Apple TV / tvOS 27+.
+        let pin_start =
+            client.send_raw_wire("HTTP/1.1", "POST", "/pair-pin-start", &hdrs, &[])?;
+        if pin_start.status_code == 403 {
+            return Err(
+                "Receiver refused AirPlay pairing (403 Forbidden). On macOS, set System Settings → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for: Anyone on the Same Network."
+                    .into(),
+            );
+        }
+
+        // M1: Method=0 (Pair-Setup), State=1 (non-transient: NO HAP_FLAG_TRANSIENT)
+        let m1_body = tlv8_encode(&[(TLV_METHOD, &[0x00]), (TLV_STATE, &[0x01])]);
+        let m2 = client.send_raw_wire("HTTP/1.1", "POST", "/pair-setup", &hdrs, &m1_body)?;
         if m2.status_code == 403 {
             return Err(
                 "Receiver refused AirPlay pairing (403 Forbidden). On macOS, set System Settings → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for: Anyone on the Same Network."
@@ -228,21 +303,153 @@ impl AirPlayClient {
             client,
             salt,
             server_b,
+            client_name: DEFAULT_CLIENT_NAME.to_string(),
             created_at: Instant::now(),
         })
     }
 
-    /// Connects to an AirPlay 2 receiver and performs HAP Transient Pairing
-    /// (`X-Apple-HKP: 3`, M1–M4 SRP-6a with PIN `"3939"` or user-supplied PIN),
-    /// upgrading the TCP connection to an encrypted `HapCipher` RTSP channel.
+    /// Connects to a previously paired AirPlay 2 receiver via `POST /pair-verify`
+    /// (M1–M4 X25519 + Ed25519 mutual authentication), upgrading the connection
+    /// directly to an encrypted `HapCipher` channel with zero PIN prompt.
+    pub fn connect_hap_verify(
+        ip: Ipv4Addr,
+        port: u16,
+        creds: &HapCredentials,
+    ) -> Result<Self, String> {
+        if !is_lan_ipv4(ip) {
+            return Err("refused: target IP is not on a private LAN".into());
+        }
+        let mut client = Self {
+            stream: connect_tcp(ip, port)?,
+            cseq: 0,
+            cipher: None,
+            read_buf: Vec::with_capacity(1024),
+            session_id: generate_uuid_v4(),
+            photo_seq: 0,
+            peer_ip: ip,
+            peer_port: port,
+        };
+        let hdrs = hap_pairing_headers(DEFAULT_CLIENT_NAME);
+
+        let (pv_cli, m1_body) = PairVerifyClient::start_m1()?;
+        let m2 = client.send_raw_wire("HTTP/1.1", "POST", "/pair-verify", &hdrs, &m1_body)?;
+        if m2.status_code != 200 {
+            return Err(format!("AirPlay /pair-verify M1 failed: {}", m2.status_line));
+        }
+        let m2_tlv = tlv8_decode(&m2.body)?;
+        if let Some(err_msg) = format_hap_tlv_error("PV-M2", &m2_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m2_tlv, TLV_STATE) != Some(&[0x02][..]) {
+            return Err("AirPlay Pair-Verify M2 returned unexpected TLV state".into());
+        }
+        let server_pub = tlv8_find(&m2_tlv, TLV_PUBLIC_KEY)
+            .ok_or("AirPlay Pair-Verify M2 missing server public key")?;
+        let enc_m2 = tlv8_find(&m2_tlv, TLV_ENCRYPTED_DATA)
+            .ok_or("AirPlay Pair-Verify M2 missing encrypted data")?;
+
+        let (shared_secret, m3_body) = pv_cli.process_m2_build_m3(creds, server_pub, enc_m2)?;
+        let m4 = client.send_raw_wire("HTTP/1.1", "POST", "/pair-verify", &hdrs, &m3_body)?;
+        if m4.status_code != 200 {
+            return Err(format!("AirPlay /pair-verify M3 failed: {}", m4.status_line));
+        }
+        let m4_tlv = tlv8_decode(&m4.body)?;
+        if let Some(err_msg) = format_hap_tlv_error("PV-M4", &m4_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m4_tlv, TLV_STATE) != Some(&[0x04][..]) {
+            return Err("AirPlay Pair-Verify M4 returned unexpected TLV state".into());
+        }
+
+        client.cipher = Some(HapCipher::from_pair_verify_secret(&shared_secret)?);
+        Ok(client)
+    }
+
+    /// Connects to an open / PIN-less AirPlay 2 receiver via HAP Transient
+    /// Pairing (`Flags=0x10`, `X-Apple-HKP: 3`, M1–M4 SRP-6a with PIN `"3939"`
+    /// or caller-supplied PIN), immediately upgrading the TCP connection to an
+    /// encrypted `HapCipher` RTSP/HTTP channel at M4.
     pub fn connect_hap_transient(
         ip: Ipv4Addr,
         port: u16,
         pin: Option<&str>,
     ) -> Result<Self, String> {
-        let pending = Self::begin_hap_pin_pairing(ip, port)?;
+        if !is_lan_ipv4(ip) {
+            return Err("refused: target IP is not on a private LAN".into());
+        }
+        let mut client = Self {
+            stream: connect_tcp(ip, port)?,
+            cseq: 0,
+            cipher: None,
+            read_buf: Vec::with_capacity(1024),
+            session_id: generate_uuid_v4(),
+            photo_seq: 0,
+            peer_ip: ip,
+            peer_port: port,
+        };
+        let hdrs = [
+            ("Content-Type", "application/octet-stream"),
+            ("X-Apple-HKP", "3"),
+            ("X-Apple-Client-Name", DEFAULT_CLIENT_NAME),
+        ];
+
+        // M1: Method=0 (Pair-Setup), State=1, Flags=Transient (0x10)
+        let flags_le = HAP_FLAG_TRANSIENT.to_le_bytes();
+        let m1_body = tlv8_encode(&[
+            (TLV_METHOD, &[0x00]),
+            (TLV_STATE, &[0x01]),
+            (TLV_FLAGS, &flags_le),
+        ]);
+        let m2 = client.send_raw_rtsp("POST", "/pair-setup", &hdrs, &m1_body)?;
+        if m2.status_code == 403 {
+            return Err(
+                "Receiver refused AirPlay pairing (403 Forbidden). On macOS, set System Settings → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for: Anyone on the Same Network."
+                    .into(),
+            );
+        }
+        if m2.status_code != 200 {
+            return Err(format!("AirPlay /pair-setup M1 failed: {}", m2.status_line));
+        }
+        let m2_tlv = tlv8_decode(&m2.body)?;
+        if let Some(err_msg) = format_hap_tlv_error("M2", &m2_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m2_tlv, TLV_STATE) != Some(&[0x02][..]) {
+            return Err("AirPlay M2 returned unexpected TLV state".into());
+        }
+        let salt = tlv8_find(&m2_tlv, TLV_SALT).ok_or("AirPlay M2 missing SRP salt")?;
+        let server_b = tlv8_find(&m2_tlv, TLV_PUBLIC_KEY)
+            .ok_or("AirPlay M2 missing SRP public key")?;
+
+        let priv_a: [u8; 32] = csprng_bytes()?;
         let effective_pin = pin.filter(|p| !p.is_empty()).unwrap_or("3939");
-        pending.finish_with_pin(effective_pin)
+        let srp = srp_client_step(salt, server_b, "Pair-Setup", effective_pin, &priv_a)?;
+
+        // M3: State=3, PublicKey=A, Proof=M1
+        let m3_body = tlv8_encode(&[
+            (TLV_STATE, &[0x03]),
+            (TLV_PUBLIC_KEY, &srp.public_a),
+            (TLV_PROOF, &srp.proof_m1),
+        ]);
+        let m4 = client.send_raw_rtsp("POST", "/pair-setup", &hdrs, &m3_body)?;
+        if m4.status_code != 200 {
+            return Err(format!("AirPlay /pair-setup M3 failed: {}", m4.status_line));
+        }
+        let m4_tlv = tlv8_decode(&m4.body)?;
+        if let Some(err_msg) = format_hap_tlv_error("M4", &m4_tlv) {
+            return Err(err_msg);
+        }
+        if tlv8_find(&m4_tlv, TLV_STATE) != Some(&[0x04][..]) {
+            return Err("AirPlay M4 returned unexpected TLV state".into());
+        }
+        let server_m2 =
+            tlv8_find(&m4_tlv, TLV_PROOF).ok_or("AirPlay M4 missing server proof M2")?;
+        if !verify_srp_server_proof(&srp.expected_m2, server_m2) {
+            return Err("AirPlay M4 server proof verification failed".into());
+        }
+
+        client.cipher = Some(HapCipher::from_srp_session_key(&srp.session_key)?);
+        Ok(client)
     }
 
     /// Sends a plain HTTP/1.1 `POST /play` for legacy AirPlay 1 / RenkuCast Receiver targets.
@@ -458,8 +665,17 @@ fn format_wire(
     if method.is_empty() || uri.is_empty() || has_ctl_or_space(method) || has_ctl_or_space(uri) {
         return Err("illegal character in RTSP request line".into());
     }
+    let has_ua = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
     let mut out = if protocol == "HTTP/1.1" {
-        format!("{method} {uri} HTTP/1.1\r\nUser-Agent: MediaControl/1.0\r\n")
+        if has_ua {
+            format!("{method} {uri} HTTP/1.1\r\n")
+        } else {
+            format!("{method} {uri} HTTP/1.1\r\nUser-Agent: MediaControl/1.0\r\n")
+        }
+    } else if has_ua {
+        format!("{method} {uri} {protocol}\r\nCSeq: {cseq}\r\n")
     } else {
         format!("{method} {uri} {protocol}\r\nCSeq: {cseq}\r\nUser-Agent: AirPlay/320.20\r\n")
     };
@@ -642,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn two_step_hap_pin_pairing_completes_on_same_session() {
+    fn two_step_hap_pin_pairing_completes_m1_m6_and_pair_verify_reconnect() {
         let mut srv = crate::receiver_server::ReceiverServer::start(
             0,
             crate::receiver::ReceiverMode::AskFirst,
@@ -652,18 +868,109 @@ mod tests {
         srv.set_pin(Some("4829".into()));
         thread::sleep(Duration::from_millis(40));
 
-        // First attempt with default PIN "3939" must fail with auth error [02]
+        // Probe /info detects device_id and PIN statusFlags in AskFirst mode
+        let info = AirPlayClient::probe_device_info(Ipv4Addr::LOCALHOST, srv.port).unwrap();
+        assert!(info.device_id.is_some());
+        assert!(AirPlayClient::status_flags_require_pin(info.status_flags));
+
+        // First attempt with default transient PIN "3939" must fail with auth error [02]
         let err = AirPlayClient::connect_hap_transient(Ipv4Addr::LOCALHOST, srv.port, None)
             .err()
             .expect("expected auth rejection for wrong default PIN");
         assert!(err.contains("HAP error [02]") || err.contains("auth rejected"));
 
-        // Two-step pairing holds M1->M2 open while user reads TV PIN, then finishes M3->M4
+        // Interactive PIN pairing sends /pair-pin-start + non-transient M1-M6 + /pair-verify
         let pending = AirPlayClient::begin_hap_pin_pairing(Ipv4Addr::LOCALHOST, srv.port).unwrap();
-        let mut client = pending.finish_with_pin("4829").unwrap();
+        let (mut client, creds) = pending.finish_with_pin_and_creds("4829").unwrap();
+        assert!(client.is_encrypted());
         let opt = client.send_options().unwrap();
         assert_eq!(opt.status_code, 200);
+        drop(client);
+
+        // Receiver must have received PinPrompt from POST /pair-pin-start
+        let mut saw_pin_prompt = false;
+        for _ in 0..20 {
+            if matches!(
+                srv.try_recv_event(),
+                Some(crate::receiver_server::ReceiverEvent::PinPrompt { .. })
+            ) {
+                saw_pin_prompt = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_pin_prompt, "expected /pair-pin-start to emit PinPrompt");
+
+        // Zero-PIN reconnect using persisted HapCredentials via POST /pair-verify
+        let mut reconnected =
+            AirPlayClient::connect_hap_verify(Ipv4Addr::LOCALHOST, srv.port, &creds).unwrap();
+        assert!(reconnected.is_encrypted());
+        assert_eq!(reconnected.send_options().unwrap().status_code, 200);
+
+        // Unpaired credentials must be rejected in AskFirst mode
+        let mut bogus_creds = creds.clone();
+        bogus_creds.client_id = b"unpaired-client".to_vec();
+        assert!(
+            AirPlayClient::connect_hap_verify(Ipv4Addr::LOCALHOST, srv.port, &bogus_creds).is_err()
+        );
+
         srv.shutdown();
+    }
+
+    #[test]
+    fn begin_hap_pin_pairing_sends_pair_pin_start_client_name_and_no_transient_flag() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 2048];
+
+            // Expect 1: POST /pair-pin-start HTTP/1.1 with X-Apple-Client-Name: RenkuOS
+            let n1 = s.read(&mut buf).unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n1]).to_string();
+            assert!(req1.starts_with("POST /pair-pin-start HTTP/1.1\r\n"), "got: {req1}");
+            assert!(req1.contains("X-Apple-Client-Name: RenkuOS\r\n"), "missing client name: {req1}");
+            assert!(req1.contains("User-Agent: AirPlay/320.20\r\n"), "missing AirPlay UA: {req1}");
+            assert_eq!(req1.matches("User-Agent:").count(), 1, "duplicate User-Agent: {req1}");
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+
+            // Expect 2: POST /pair-setup HTTP/1.1 M1 WITHOUT TLV_FLAGS
+            let n2 = s.read(&mut buf).unwrap();
+            let raw2 = &buf[..n2];
+            let sep = raw2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr2 = std::str::from_utf8(&raw2[..sep]).unwrap();
+            assert!(hdr2.starts_with("POST /pair-setup HTTP/1.1\r\n"), "got: {hdr2}");
+            assert!(hdr2.contains("X-Apple-Client-Name: RenkuOS\r\n"));
+            let m1_tlvs = tlv8_decode(&raw2[sep + 4..]).unwrap();
+            assert_eq!(tlv8_find(&m1_tlvs, TLV_METHOD), Some(&[0x00][..]));
+            assert_eq!(tlv8_find(&m1_tlvs, TLV_STATE), Some(&[0x01][..]));
+            assert_eq!(
+                tlv8_find(&m1_tlvs, TLV_FLAGS),
+                None,
+                "interactive PIN M1 must NOT set HAP_FLAG_TRANSIENT"
+            );
+
+            // Respond with backoff error [03] + retry delay 120s to test propagation
+            let err_tlv = tlv8_encode(&[
+                (TLV_STATE, &[0x02]),
+                (TLV_ERROR, &[0x03]),
+                (TLV_RETRY_DELAY, &120u16.to_le_bytes()),
+            ]);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                err_tlv.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.write_all(&err_tlv).unwrap();
+        });
+
+        let err = AirPlayClient::begin_hap_pin_pairing(Ipv4Addr::LOCALHOST, port)
+            .err()
+            .expect("expected backoff error");
+        assert_eq!(err, "AirPlay M2 returned HAP error [03] (retry after 120s)");
+        handle.join().unwrap();
     }
 
     #[test]
@@ -714,6 +1021,7 @@ mod tests {
             },
             salt: vec![1u8; 16],
             server_b: vec![2u8; 384],
+            client_name: DEFAULT_CLIENT_NAME.to_string(),
             created_at: Instant::now() - Duration::from_secs(120),
         };
         let err = pending.finish_with_pin("1234").err().unwrap();
