@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 4096;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_KEEPALIVE_REQUESTS: usize = 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(6);
 const QUICK_ERROR_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_CONCURRENT_CLIENTS: usize = 8;
 const STREAM_MAX_WIDTH: u32 = 1280;
@@ -198,221 +200,289 @@ fn handle_client(
     stop: &AtomicBool,
 ) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
 
     let mut req_buf = Vec::with_capacity(512);
-    let deadline = Instant::now() + HEADER_TIMEOUT;
     let mut tmp = [0u8; 512];
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return;
+
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        let idle_timeout = if req_idx == 0 {
+            HEADER_TIMEOUT
+        } else {
+            KEEPALIVE_IDLE_TIMEOUT
         };
-        if remaining.is_zero() {
-            return;
-        }
-        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))));
-        match stream.read(&mut tmp) {
-            Ok(0) => return,
-            Ok(n) => {
-                req_buf.extend_from_slice(&tmp[..n]);
-                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-                if req_buf.len() >= MAX_HEADER_BYTES {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    return;
-                }
+        let deadline = Instant::now() + idle_timeout;
+        let hdr_end = loop {
+            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
+            if stop.load(Ordering::Acquire) {
+                return;
             }
-            Err(_) => return,
-        }
-    }
-
-    let Some(first_line_end) = req_buf.windows(2).position(|w| w == b"\r\n") else {
-        let _ = stream.write_all(
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
-    };
-    let Ok(first_line) = std::str::from_utf8(&req_buf[..first_line_end]) else {
-        let _ = stream.write_all(
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
-    };
-    let parts: Vec<&str> = first_line.split(' ').collect();
-    if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") {
-        let _ = stream.write_all(
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
-    }
-    let method = parts[0];
-    let path = parts[1];
-
-    if method != "GET" && method != "HEAD" {
-        let _ = stream.write_all(
-            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
-    }
-
-    // Expected path: /<token>/screen.jpg or /<token>/screen.mjpg (strip optional ?query)
-    let clean_path = path.split('?').next().unwrap_or(path);
-    let trimmed = clean_path.strip_prefix('/').unwrap_or("");
-    let Some((req_token, tail)) = trimmed.split_once('/') else {
-        let _ = stream.write_all(
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
-    };
-    if !constant_time_eq(req_token.as_bytes(), expected_token.as_bytes()) {
-        let _ = stream.write_all(
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        return;
-    }
-
-    match tail {
-        "screen.jpg" => {
-            let Ok(jpeg) = encode_screen_jpeg(
-                STREAM_MAX_WIDTH,
-                STREAM_MAX_HEIGHT,
-                STREAM_JPEG_QUALITY,
-            ) else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return;
             };
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: image/jpeg\r\n\
-                 Content-Length: {}\r\n\
-                 Cache-Control: no-store, no-cache, must-revalidate\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Connection: close\r\n\r\n",
-                jpeg.len()
+            if remaining.is_zero() {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))));
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.len() >= MAX_HEADER_BYTES
+                        && !req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                    {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+        };
+
+        let raw_hdr = req_buf[..hdr_end].to_vec();
+        req_buf.drain(..hdr_end + 4);
+
+        let Ok(hdr_text) = std::str::from_utf8(&raw_hdr) else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
-            if stream.write_all(hdr.as_bytes()).is_err() {
-                return;
-            }
-            if method == "GET" {
-                let _ = stream.write_all(&jpeg);
-            }
-            let _ = stream.flush();
+            return;
+        };
+        let Some(first_line) = hdr_text.lines().next() else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        };
+        let parts: Vec<&str> = first_line.split(' ').collect();
+        if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
         }
-        "screen.mjpg" => {
-            let hdr = "HTTP/1.1 200 OK\r\n\
-                       Content-Type: multipart/x-mixed-replace; boundary=renkuframe\r\n\
-                       Cache-Control: no-store, no-cache, must-revalidate\r\n\
-                       Pragma: no-cache\r\n\
-                       Access-Control-Allow-Origin: *\r\n\
-                       Connection: close\r\n\r\n";
-            if stream.write_all(hdr.as_bytes()).is_err() {
-                return;
+        let method = parts[0];
+        let path = parts[1];
+        let is_http11 = parts[2] == "HTTP/1.1";
+        let mut conn_close = !is_http11;
+        for line in hdr_text.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("Connection")
+            {
+                let v_low = v.to_ascii_lowercase();
+                if v_low.contains("close") {
+                    conn_close = true;
+                } else if v_low.contains("keep-alive") {
+                    conn_close = false;
+                }
             }
-            if method == "HEAD" {
-                let _ = stream.flush();
-                return;
-            }
-            while !stop.load(Ordering::Acquire) {
-                let tick = Instant::now();
+        }
+        let keep_alive = !conn_close && req_idx + 1 < MAX_KEEPALIVE_REQUESTS;
+        let conn_hdr = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=15"
+        } else {
+            "Connection: close"
+        };
+
+        if method != "GET" && method != "HEAD" {
+            let _ = stream.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+
+        // Expected path: /<token>/screen.jpg, /<token>/screen.mjpg, /<token>/stream.m3u8, /<token>/seg-N.ts
+        let clean_path = path.split('?').next().unwrap_or(path);
+        let trimmed = clean_path.strip_prefix('/').unwrap_or("");
+        let Some((req_token, tail)) = trimmed.split_once('/') else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        };
+        if !constant_time_eq(req_token.as_bytes(), expected_token.as_bytes()) {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+
+        match tail {
+            "screen.jpg" => {
                 let Ok(jpeg) = encode_screen_jpeg(
                     STREAM_MAX_WIDTH,
                     STREAM_MAX_HEIGHT,
                     STREAM_JPEG_QUALITY,
                 ) else {
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
                 };
-                let part_hdr = format!(
-                    "--renkuframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: image/jpeg\r\n\
+                     Content-Length: {}\r\n\
+                     Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                     Access-Control-Allow-Origin: *\r\n\
+                     {conn_hdr}\r\n\r\n",
                     jpeg.len()
                 );
-                if stream.write_all(part_hdr.as_bytes()).is_err()
-                    || stream.write_all(&jpeg).is_err()
-                    || stream.write_all(b"\r\n").is_err()
-                    || stream.flush().is_err()
-                {
-                    break;
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
                 }
-                while tick.elapsed() < frame_interval && !stop.load(Ordering::Acquire) {
-                    let rem = frame_interval.saturating_sub(tick.elapsed());
-                    thread::sleep(rem.min(Duration::from_millis(25)));
+                if method == "GET" && stream.write_all(&jpeg).is_err() {
+                    return;
+                }
+                if stream.flush().is_err() || !keep_alive {
+                    return;
                 }
             }
-        }
-        "stream.m3u8" => {
-            let playlist = build_live_hls_playlist(started_at);
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: application/vnd.apple.mpegurl\r\n\
-                 Content-Length: {}\r\n\
-                 Cache-Control: no-store, no-cache, must-revalidate\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Connection: close\r\n\r\n",
-                playlist.len()
-            );
-            if stream.write_all(hdr.as_bytes()).is_err() {
+            "screen.mjpg" => {
+                let hdr = "HTTP/1.1 200 OK\r\n\
+                           Content-Type: multipart/x-mixed-replace; boundary=renkuframe\r\n\
+                           Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                           Pragma: no-cache\r\n\
+                           Access-Control-Allow-Origin: *\r\n\
+                           Connection: close\r\n\r\n";
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                if method == "HEAD" {
+                    let _ = stream.flush();
+                    return;
+                }
+                while !stop.load(Ordering::Acquire) {
+                    let tick = Instant::now();
+                    let Ok(jpeg) = encode_screen_jpeg(
+                        STREAM_MAX_WIDTH,
+                        STREAM_MAX_HEIGHT,
+                        STREAM_JPEG_QUALITY,
+                    ) else {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    };
+                    let part_hdr = format!(
+                        "--renkuframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                        jpeg.len()
+                    );
+                    if stream.write_all(part_hdr.as_bytes()).is_err()
+                        || stream.write_all(&jpeg).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                        || stream.flush().is_err()
+                    {
+                        break;
+                    }
+                    while tick.elapsed() < frame_interval && !stop.load(Ordering::Acquire) {
+                        let rem = frame_interval.saturating_sub(tick.elapsed());
+                        thread::sleep(rem.min(Duration::from_millis(25)));
+                    }
+                }
                 return;
             }
-            if method == "GET" {
-                let _ = stream.write_all(playlist.as_bytes());
+            "stream.m3u8" => {
+                let t0 = Instant::now();
+                let playlist = build_live_hls_playlist(started_at);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/vnd.apple.mpegurl\r\n\
+                     Content-Length: {}\r\n\
+                     Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                     Access-Control-Allow-Origin: *\r\n\
+                     {conn_hdr}\r\n\r\n",
+                    playlist.len()
+                );
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                if method == "GET" && stream.write_all(playlist.as_bytes()).is_err() {
+                    return;
+                }
+                let ok = stream.flush().is_ok();
+                if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some() {
+                    let seq = playlist
+                        .lines()
+                        .find(|l| l.starts_with("#EXT-X-MEDIA-SEQUENCE:"))
+                        .unwrap_or("?");
+                    eprintln!(
+                        "[hls] {method} stream.m3u8 ({seq}, {}B, ka={keep_alive}, {:.1}ms)",
+                        playlist.len(),
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                if !ok || !keep_alive {
+                    return;
+                }
             }
-            let _ = stream.flush();
-        }
-        other
-            if other.starts_with("seg-")
-                && other.ends_with(".ts")
-                && other.len() <= 27 =>
-        {
-            let num_str = &other[4..other.len() - 3];
-            let Ok(seg_seq) = num_str.parse::<u64>() else {
+            other
+                if other.starts_with("seg-")
+                    && other.ends_with(".ts")
+                    && other.len() <= 27 =>
+            {
+                let t0 = Instant::now();
+                let num_str = &other[4..other.len() - 3];
+                let Ok(seg_seq) = num_str.parse::<u64>() else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                };
+                let Ok(ts_bytes) = encode_screen_hls_segment(seg_seq) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                };
+                let enc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: video/mp2t\r\n\
+                     Content-Length: {}\r\n\
+                     Cache-Control: no-store, no-cache, must-revalidate\r\n\
+                     Access-Control-Allow-Origin: *\r\n\
+                     {conn_hdr}\r\n\r\n",
+                    ts_bytes.len()
+                );
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let write_ok = if method == "GET" {
+                    stream.write_all(&ts_bytes).is_ok()
+                } else {
+                    true
+                };
+                let flush_ok = stream.flush().is_ok();
+                if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some() {
+                    eprintln!(
+                        "[hls] {method} {other} ({}B, ka={keep_alive}, enc={enc_ms:.1}ms, total={:.1}ms, ok={})",
+                        ts_bytes.len(),
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        write_ok && flush_ok
+                    );
+                }
+                if !write_ok || !flush_ok || !keep_alive {
+                    return;
+                }
+            }
+            _ => {
                 let _ = stream.write_all(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
                 return;
-            };
-            let Ok(ts_bytes) = encode_screen_hls_segment(seg_seq) else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                return;
-            };
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: video/mp2t\r\n\
-                 Content-Length: {}\r\n\
-                 Cache-Control: no-store, no-cache, must-revalidate\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Connection: close\r\n\r\n",
-                ts_bytes.len()
-            );
-            if stream.write_all(hdr.as_bytes()).is_err() {
-                return;
             }
-            if method == "GET" {
-                let _ = stream.write_all(&ts_bytes);
-            }
-            let _ = stream.flush();
-        }
-        _ => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
         }
     }
 }
@@ -466,7 +536,9 @@ mod tests {
         {
             let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, srv.port)).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let req = format!("GET {snap_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let req = format!(
+                "GET {snap_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
             s.write_all(req.as_bytes()).unwrap();
             let mut raw = Vec::new();
             let _ = s.read_to_end(&mut raw);
@@ -516,42 +588,74 @@ mod tests {
             assert!(head.contains("--renkuframe\r\n"), "head={head}");
         }
 
-        // 4. Valid token HLS playlist + MPEG-TS segment -> 200 OK + #EXTM3U + 188B TS packets
+        // 4. Valid token HLS playlist + MPEG-TS segment over ONE persistent HTTP/1.1 keep-alive connection
         let hls_path = srv
             .hls_url
             .split_once(&format!(":{}", srv.port))
             .unwrap()
             .1
             .to_string();
-        {
-            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, srv.port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let req = format!("GET {hls_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            s.write_all(req.as_bytes()).unwrap();
-            let mut raw = String::new();
-            let _ = s.read_to_string(&mut raw);
-            assert!(raw.starts_with("HTTP/1.1 200 OK"), "raw={raw}");
-            assert!(raw.contains("application/vnd.apple.mpegurl"));
-            assert!(raw.contains("#EXTM3U"));
-            assert!(raw.contains("seg-1.ts"));
-        }
         let seg_path = hls_path.replace("stream.m3u8", "seg-1.ts");
         {
             let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, srv.port)).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let req = format!("GET {seg_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            s.write_all(req.as_bytes()).unwrap();
-            let mut raw = Vec::new();
-            let _ = s.read_to_end(&mut raw);
-            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let hdr = String::from_utf8_lossy(&raw[..split]);
-            let body = &raw[split + 4..];
-            assert!(hdr.starts_with("HTTP/1.1 200 OK"), "hdr={hdr}");
-            assert!(hdr.contains("Content-Type: video/mp2t"));
-            assert!(!body.is_empty() && body.len().is_multiple_of(188));
-            assert_eq!(body[0], 0x47);
+
+            // Request 1: stream.m3u8 (keep-alive)
+            let req1 = format!("GET {hls_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            s.write_all(req1.as_bytes()).unwrap();
+            let (hdr1, body1) = read_http_response(&mut s);
+            assert!(hdr1.starts_with("HTTP/1.1 200 OK"), "hdr1={hdr1}");
+            assert!(hdr1.contains("application/vnd.apple.mpegurl"));
+            assert!(hdr1.contains("Connection: keep-alive"));
+            let pl = String::from_utf8_lossy(&body1);
+            assert!(pl.contains("#EXTM3U"));
+            assert!(pl.contains("seg-1.ts"));
+
+            // Request 2 on the SAME socket: seg-1.ts (Connection: close)
+            let req2 = format!(
+                "GET {seg_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req2.as_bytes()).unwrap();
+            let (hdr2, body2) = read_http_response(&mut s);
+            assert!(hdr2.starts_with("HTTP/1.1 200 OK"), "hdr2={hdr2}");
+            assert!(hdr2.contains("Content-Type: video/mp2t"));
+            assert!(hdr2.contains("Connection: close"));
+            assert!(!body2.is_empty() && body2.len().is_multiple_of(188));
+            assert_eq!(body2[0], 0x47);
         }
 
         srv.shutdown();
+    }
+
+    fn read_http_response(s: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let split = loop {
+            let n = s.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let hdr = String::from_utf8_lossy(&buf[..split]).to_string();
+        let cl = hdr
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("Content-Length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .expect("Content-Length header");
+        let mut body = buf[split + 4..].to_vec();
+        while body.len() < cl {
+            let n = s.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(cl);
+        (hdr, body)
     }
 }

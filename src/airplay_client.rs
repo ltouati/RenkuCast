@@ -1013,6 +1013,11 @@ fn run_event_channel_loop(
             let body = plain[hdr_end + 4..total].to_vec();
             plain.drain(..total);
 
+            if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some()
+                && let Some(summary) = summarize_event_body(&body)
+            {
+                eprintln!("[ap2-event] {summary}");
+            }
             if event_body_signals_stopped(&body) {
                 ended.store(true, Ordering::Release);
             }
@@ -1072,6 +1077,18 @@ fn run_event_channel_loop(
             }
         }
     }
+}
+
+fn summarize_event_body(body: &[u8]) -> Option<String> {
+    let outer = plist::from_bytes::<plist::Value>(body).ok()?;
+    let inner_bytes = outer
+        .as_dictionary()?
+        .get("params")?
+        .as_dictionary()?
+        .get("data")?
+        .as_data()?;
+    let inner = plist::from_bytes::<plist::Value>(inner_bytes).ok()?;
+    Some(format!("{inner:?}"))
 }
 
 fn event_body_signals_stopped(body: &[u8]) -> bool {

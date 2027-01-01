@@ -10,6 +10,7 @@ use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, Windo
 use gpui_renku::RenkuPlatform;
 use renku_cast::airplay_client::AirPlayClient;
 use renku_cast::castv2_client::CastV2Client;
+use renku_cast::hap::AirPlayPairingStore;
 use renku_cast::i18n::{APP_SIGNATURE, Catalog};
 use renku_cast::mdns::discover_lan_devices;
 use renku_cast::receiver::ReceiverMode;
@@ -30,7 +31,7 @@ fn print_help() {
     println!("  --send-photo <ip[:port]> [pin]      HAP-pair & send a test JPEG via PUT /photo (no stop)");
     println!("  --pair-airplay <ip[:port]>          Probe & HAP-pair with an AirPlay 2 receiver");
     println!("  --pair-airplay-pin <ip[:port]> <p>  Pair with PIN & test encrypted photo/play/stop");
-    println!("  --cast-airplay2 <ip[:port]> <pin>   Test AirPlay 2 VideoV2 HLS (SETUP type 130 + /command)");
+    println!("  --cast-airplay2 <ip[:port]> <pin|saved> [secs]  Test AirPlay 2 VideoV2 HLS (SETUP type 130 + /command)");
     println!("  --test-castv2 <ip[:port]>           Connect over TLS, status & volume on Cast v2");
     println!("  --mirror-castv2 <ip[:port]>         Launch Default Media Receiver & mirror screen");
     println!("  --test-receiver                     Run full loopback self-test on ReceiverServer");
@@ -81,7 +82,7 @@ fn main() -> ExitCode {
     let mut locale_override: Option<String> = None;
     let mut pair_airplay: Option<String> = None;
     let mut pair_airplay_pin: Option<(String, String)> = None;
-    let mut cast_airplay2: Option<(String, String)> = None;
+    let mut cast_airplay2: Option<(String, String, u64)> = None;
     let mut send_photo: Option<(String, Option<String>)> = None;
     let mut test_castv2: Option<String> = None;
     let mut mirror_castv2: Option<String> = None;
@@ -144,9 +145,19 @@ fn main() -> ExitCode {
                 }
             },
             "--cast-airplay2" => match (args.next(), args.next()) {
-                (Some(t), Some(p)) => cast_airplay2 = Some((t, p)),
+                (Some(t), Some(p)) => {
+                    let hold = args
+                        .peek()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|v| {
+                            let _ = args.next();
+                            v.min(300)
+                        })
+                        .unwrap_or(0);
+                    cast_airplay2 = Some((t, p, hold));
+                }
                 _ => {
-                    eprintln!("Error: --cast-airplay2 requires <ip[:port]> <pin>");
+                    eprintln!("Error: --cast-airplay2 requires <ip[:port]> <pin|saved> [secs]");
                     return ExitCode::FAILURE;
                 }
             },
@@ -249,7 +260,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Some((target, pin)) = cast_airplay2 {
+    if let Some((target, pin, hold_secs)) = cast_airplay2 {
         let (ip, port) = match parse_ip_port(&target, 7000) {
             Ok(v) => v,
             Err(e) => {
@@ -257,18 +268,37 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let pending = match AirPlayClient::begin_hap_pin_pairing(ip, port) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("[ERROR] begin_hap_pin_pairing failed: {e}");
+        let mut client = if pin == "saved" {
+            let Some(dev_id) = AirPlayClient::probe_device_info(ip, port).and_then(|i| i.device_id)
+            else {
+                eprintln!("[ERROR] could not read deviceID from GET /info on {ip}:{port}");
                 return ExitCode::FAILURE;
+            };
+            let Some(creds) = AirPlayPairingStore::load(&dev_id) else {
+                eprintln!("[ERROR] no saved pairing credentials for deviceID {dev_id}");
+                return ExitCode::FAILURE;
+            };
+            match AirPlayClient::connect_hap_verify(ip, port, &creds) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[ERROR] connect_hap_verify failed: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
-        };
-        let mut client = match pending.finish_with_pin(&pin) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[ERROR] finish_with_pin failed: {e}");
-                return ExitCode::FAILURE;
+        } else {
+            let pending = match AirPlayClient::begin_hap_pin_pairing(ip, port) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[ERROR] begin_hap_pin_pairing failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match pending.finish_with_pin(&pin) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[ERROR] finish_with_pin failed: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         };
         let mut srv = match ScreenStreamServer::start(ip, 6) {
@@ -289,11 +319,34 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if let Err(e) = client.send_feedback(&ap2) {
-            eprintln!("[ERROR] POST /feedback failed: {e}");
-            client.stop_airplay2_video(ap2);
-            srv.shutdown();
-            return ExitCode::FAILURE;
+        let started = std::time::Instant::now();
+        loop {
+            match client.send_feedback(&ap2) {
+                Ok(fb) => {
+                    if std::env::var_os("RENKU_CAST_TRACE_HLS").is_some()
+                        && let Ok(val) = plist::from_bytes::<plist::Value>(&fb.body)
+                    {
+                        eprintln!(
+                            "[feedback t={:.1}s] {val:?}",
+                            started.elapsed().as_secs_f32()
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] POST /feedback failed: {e}");
+                    client.stop_airplay2_video(ap2);
+                    srv.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            }
+            if ap2.is_ended() {
+                println!("[INFO] receiver ended playback at {:.1}s", started.elapsed().as_secs_f32());
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(hold_secs) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(2));
         }
         client.stop_airplay2_video(ap2);
         srv.shutdown();
@@ -537,8 +590,15 @@ fn main() -> ExitCode {
             {
                 let sep = seg_b.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
                 let ts_body = &seg_b[sep + 4..];
-                if ts_body.is_empty() || !ts_body.len().is_multiple_of(188) || ts_body[0] != 0x47 {
-                    eprintln!("[ERROR] Invalid MPEG-TS HLS segment ({} bytes)", ts_body.len());
+                if ts_body.is_empty()
+                    || !ts_body.len().is_multiple_of(188)
+                    || ts_body[0] != 0x47
+                    || ts_body.len() > 128 * 1024
+                {
+                    eprintln!(
+                        "[ERROR] Invalid or uncompressed MPEG-TS HLS segment ({} bytes)",
+                        ts_body.len()
+                    );
                     return ExitCode::FAILURE;
                 }
                 println!(
