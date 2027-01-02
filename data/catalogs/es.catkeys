@@ -26,7 +26,7 @@ Decline	Cast		Rechazar
 Accept	Cast		Aceptar
 Waiting for a device to connect…	Cast		Esperando un dispositivo…
 Pairing requested — enter PIN shown above	Cast		Enlace solicitado — introduce el PIN mostrado arriba
-iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		Duplicar pantalla de iPhone requiere Apple FairPlay. Transmite fotos, videos o desde RenkuOS.
+iPhone Screen Mirroring isn't supported yet — cast photos or videos, or mirror from another RenkuOS computer	Cast		La duplicación de pantalla del iPhone aún no es compatible — transmite fotos o videos, o duplica desde otro equipo RenkuOS
 Enter the 4-digit PIN shown on your TV	Cast		Introduce el PIN de 4 dígitos mostrado en tu TV
 Pair	Cast		Enlazar
 Cancel	Cast		Cancelar
@@ -37,3 +37,20 @@ Device is busy — wait a moment and try again.	Cast		El dispositivo está ocupa
 Device is busy — wait ~{n} min and try again.	Cast		El dispositivo está ocupado — espera ~{n} min e inténtalo de nuevo.
 Device is busy — wait {n}s and try again.	Cast		El dispositivo está ocupado — espera {n}s e inténtalo de nuevo.
 PIN expired — enter the new code.	Cast		PIN caducado — introduce el nuevo código.
+AirPlay — RenkuOS	Cast		AirPlay — RenkuOS
+AirPlay — {peer}	Cast		AirPlay — {peer}
+Screen Mirroring	Cast		Duplicación de pantalla
+Disconnect	Cast		Desconectar
+Disconnected	Cast		Desconectado
+Could not reach the device. Check that it is turned on and on the same Wi-Fi.	Cast		No se pudo conectar con el dispositivo. Comprueba que esté encendido y en el mismo Wi-Fi.
+The device took too long to respond. Try again.	Cast		El dispositivo tardó demasiado en responder. Inténtalo de nuevo.
+The connection was closed by the device. Try again.	Cast		El dispositivo cerró la conexión. Inténtalo de nuevo.
+Could not start screen sharing. Try again.	Cast		No se pudo iniciar la pantalla compartida. Inténtalo de nuevo.
+Could not connect to the device. Try again.	Cast		No se pudo conectar con el dispositivo. Inténtalo de nuevo.
+Connection rejected — incorrect PIN.	Cast		Conexión rechazada — PIN incorrecto.
+Too many wrong PIN attempts — wait a minute and try again.	Cast		Demasiados intentos de PIN incorrectos — espera un minuto e inténtalo de nuevo.
+Blocked a device outside your local Wi-Fi network.	Cast		Se bloqueó un dispositivo fuera de tu red Wi-Fi local.
+Receiving is turned off.	Cast		La recepción está desactivada.
+Incoming connection was declined.	Cast		La conexión entrante fue rechazada.
+Using built-in receiver for photos, videos, and RenkuOS mirroring.	Cast		Usando el receptor integrado para fotos, videos y duplicación desde RenkuOS.
+Could not start receiving on this network. Try again.	Cast		No se pudo iniciar la recepción en esta red. Inténtalo de nuevo.

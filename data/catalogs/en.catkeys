@@ -26,7 +26,7 @@ Decline	Cast		Decline
 Accept	Cast		Accept
 Waiting for a device to connect…	Cast		Waiting for a device to connect…
 Pairing requested — enter PIN shown above	Cast		Pairing requested — enter PIN shown above
-iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.
+iPhone Screen Mirroring isn't supported yet — cast photos or videos, or mirror from another RenkuOS computer	Cast		iPhone Screen Mirroring isn't supported yet — cast photos or videos, or mirror from another RenkuOS computer
 Enter the 4-digit PIN shown on your TV	Cast		Enter the 4-digit PIN shown on your TV
 Pair	Cast		Pair
 Cancel	Cast		Cancel
@@ -37,3 +37,20 @@ Device is busy — wait a moment and try again.	Cast		Device is busy — wait a 
 Device is busy — wait ~{n} min and try again.	Cast		Device is busy — wait ~{n} min and try again.
 Device is busy — wait {n}s and try again.	Cast		Device is busy — wait {n}s and try again.
 PIN expired — enter the new code.	Cast		PIN expired — enter the new code.
+AirPlay — RenkuOS	Cast		AirPlay — RenkuOS
+AirPlay — {peer}	Cast		AirPlay — {peer}
+Screen Mirroring	Cast		Screen Mirroring
+Disconnect	Cast		Disconnect
+Disconnected	Cast		Disconnected
+Could not reach the device. Check that it is turned on and on the same Wi-Fi.	Cast		Could not reach the device. Check that it is turned on and on the same Wi-Fi.
+The device took too long to respond. Try again.	Cast		The device took too long to respond. Try again.
+The connection was closed by the device. Try again.	Cast		The connection was closed by the device. Try again.
+Could not start screen sharing. Try again.	Cast		Could not start screen sharing. Try again.
+Could not connect to the device. Try again.	Cast		Could not connect to the device. Try again.
+Connection rejected — incorrect PIN.	Cast		Connection rejected — incorrect PIN.
+Too many wrong PIN attempts — wait a minute and try again.	Cast		Too many wrong PIN attempts — wait a minute and try again.
+Blocked a device outside your local Wi-Fi network.	Cast		Blocked a device outside your local Wi-Fi network.
+Receiving is turned off.	Cast		Receiving is turned off.
+Incoming connection was declined.	Cast		Incoming connection was declined.
+Using built-in receiver for photos, videos, and RenkuOS mirroring.	Cast		Using built-in receiver for photos, videos, and RenkuOS mirroring.
+Could not start receiving on this network. Try again.	Cast		Could not start receiving on this network. Try again.

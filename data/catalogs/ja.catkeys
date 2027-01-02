@@ -26,7 +26,7 @@ Decline	Cast		拒否
 Accept	Cast		許可
 Waiting for a device to connect…	Cast		デバイスの接続を待っています…
 Pairing requested — enter PIN shown above	Cast		ペアリング要求 — 上に表示されたPINを入力してください
-iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		iPhone画面ミラーリングにはApple FairPlayが必要です。写真・動画またはRenkuOSからのミラーリングをご利用ください。
+iPhone Screen Mirroring isn't supported yet — cast photos or videos, or mirror from another RenkuOS computer	Cast		iPhoneの画面ミラーリングはまだサポートされていません — 写真や動画をキャストするか、別のRenkuOSコンピュータからミラーリングしてください
 Enter the 4-digit PIN shown on your TV	Cast		テレビに表示された4桁のPINを入力してください
 Pair	Cast		ペアリング
 Cancel	Cast		キャンセル
@@ -37,3 +37,20 @@ Device is busy — wait a moment and try again.	Cast		デバイスがビジー�
 Device is busy — wait ~{n} min and try again.	Cast		デバイスがビジー状態です — 約{n}分待ってから再試行してください。
 Device is busy — wait {n}s and try again.	Cast		デバイスがビジー状態です — {n}秒待ってから再試行してください。
 PIN expired — enter the new code.	Cast		PINの有効期限が切れました — 新しいコードを入力してください。
+AirPlay — RenkuOS	Cast		AirPlay — RenkuOS
+AirPlay — {peer}	Cast		AirPlay — {peer}
+Screen Mirroring	Cast		画面ミラーリング
+Disconnect	Cast		切断
+Disconnected	Cast		切断しました
+Could not reach the device. Check that it is turned on and on the same Wi-Fi.	Cast		デバイスに接続できませんでした。電源が入っていて同じWi-Fiに接続されているか確認してください。
+The device took too long to respond. Try again.	Cast		デバイスの応答がタイムアウトしました。もう一度お試しください。
+The connection was closed by the device. Try again.	Cast		デバイスによって接続が切断されました。もう一度お試しください。
+Could not start screen sharing. Try again.	Cast		画面共有を開始できませんでした。もう一度お試しください。
+Could not connect to the device. Try again.	Cast		デバイスに接続できませんでした。もう一度お試しください。
+Connection rejected — incorrect PIN.	Cast		接続が拒否されました — PINが正しくありません。
+Too many wrong PIN attempts — wait a minute and try again.	Cast		PINの入力ミスが多すぎます — 1分ほど待ってから再試行してください。
+Blocked a device outside your local Wi-Fi network.	Cast		ローカルWi-Fiネットワーク外のデバイスをブロックしました。
+Receiving is turned off.	Cast		受信はオフになっています。
+Incoming connection was declined.	Cast		着信接続が拒否されました。
+Using built-in receiver for photos, videos, and RenkuOS mirroring.	Cast		写真・動画およびRenkuOSミラーリング用の内蔵レシーバーを使用しています。
+Could not start receiving on this network. Try again.	Cast		このネットワークで受信を開始できませんでした。もう一度お試しください。

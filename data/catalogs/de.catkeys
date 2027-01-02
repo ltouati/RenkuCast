@@ -26,7 +26,7 @@ Decline	Cast		Ablehnen
 Accept	Cast		Annehmen
 Waiting for a device to connect…	Cast		Warte auf ein Gerät…
 Pairing requested — enter PIN shown above	Cast		Kopplung angefordert — oben angezeigte PIN eingeben
-iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		iPhone-Bildschirmsynchronisierung erfordert Apple FairPlay. Streamen Sie stattdessen Fotos, Videos oder von RenkuOS.
+iPhone Screen Mirroring isn't supported yet — cast photos or videos, or mirror from another RenkuOS computer	Cast		iPhone-Bildschirmsynchronisierung wird noch nicht unterstützt — streamen Sie Fotos oder Videos oder spiegeln Sie von einem anderen RenkuOS-Computer
 Enter the 4-digit PIN shown on your TV	Cast		Geben Sie die 4-stellige PIN auf Ihrem TV ein
 Pair	Cast		Koppeln
 Cancel	Cast		Abbrechen
@@ -37,3 +37,20 @@ Device is busy — wait a moment and try again.	Cast		Gerät ist beschäftigt �
 Device is busy — wait ~{n} min and try again.	Cast		Gerät ist beschäftigt — ca. {n} Min. warten und erneut versuchen.
 Device is busy — wait {n}s and try again.	Cast		Gerät ist beschäftigt — {n} Sek. warten und erneut versuchen.
 PIN expired — enter the new code.	Cast		PIN abgelaufen — bitte neuen Code eingeben.
+AirPlay — RenkuOS	Cast		AirPlay — RenkuOS
+AirPlay — {peer}	Cast		AirPlay — {peer}
+Screen Mirroring	Cast		Bildschirmsynchronisierung
+Disconnect	Cast		Trennen
+Disconnected	Cast		Getrennt
+Could not reach the device. Check that it is turned on and on the same Wi-Fi.	Cast		Gerät nicht erreichbar. Prüfen Sie, ob es eingeschaltet und im selben WLAN ist.
+The device took too long to respond. Try again.	Cast		Das Gerät hat nicht rechtzeitig geantwortet. Bitte erneut versuchen.
+The connection was closed by the device. Try again.	Cast		Die Verbindung wurde vom Gerät beendet. Bitte erneut versuchen.
+Could not start screen sharing. Try again.	Cast		Bildschirmfreigabe konnte nicht gestartet werden. Bitte erneut versuchen.
+Could not connect to the device. Try again.	Cast		Verbindung zum Gerät fehlgeschlagen. Bitte erneut versuchen.
+Connection rejected — incorrect PIN.	Cast		Verbindung abgelehnt — falsche PIN.
+Too many wrong PIN attempts — wait a minute and try again.	Cast		Zu viele falsche PIN-Versuche — bitte eine Minute warten und erneut versuchen.
+Blocked a device outside your local Wi-Fi network.	Cast		Ein Gerät außerhalb Ihres lokalen WLANs wurde blockiert.
+Receiving is turned off.	Cast		Der Empfang ist ausgeschaltet.
+Incoming connection was declined.	Cast		Eingehende Verbindung wurde abgelehnt.
+Using built-in receiver for photos, videos, and RenkuOS mirroring.	Cast		Integrierter Empfänger wird für Fotos, Videos und RenkuOS-Spiegelung verwendet.
+Could not start receiving on this network. Try again.	Cast		Empfang konnte in diesem Netzwerk nicht gestartet werden. Bitte erneut versuchen.

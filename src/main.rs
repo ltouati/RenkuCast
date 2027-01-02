@@ -790,10 +790,11 @@ fn main() -> ExitCode {
             size(px((460.0 * ui_scale).round()), px((440.0 * ui_scale).round())),
             cx,
         );
+        let window_title: gpui::SharedString = catalog.tr("Cast").to_string().into();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Cast".into()),
+                title: Some(window_title),
                 ..Default::default()
             }),
             focus: true,

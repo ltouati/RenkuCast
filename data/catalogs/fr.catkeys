@@ -26,7 +26,7 @@ Decline	Cast		Refuser
 Accept	Cast		Accepter
 Waiting for a device to connect…	Cast		En attente d’un appareil…
 Pairing requested — enter PIN shown above	Cast		Jumelage demandé — saisissez le code PIN affiché ci-dessus
-iPhone Screen Mirroring requires Apple FairPlay. Cast Photos, Videos, or mirror from RenkuOS instead.	Cast		La recopie d’écran iPhone requiert Apple FairPlay. Diffusez des photos, vidéos ou un écran RenkuOS.
+iPhone Screen Mirroring isn't supported yet — cast photos or videos, or mirror from another RenkuOS computer	Cast		La recopie d’écran iPhone n’est pas encore prise en charge — diffusez des photos ou vidéos, ou recopiez depuis un autre ordinateur RenkuOS
 Enter the 4-digit PIN shown on your TV	Cast		Saisissez le code PIN à 4 chiffres affiché sur votre TV
 Pair	Cast		Jumeler
 Cancel	Cast		Annuler
@@ -37,3 +37,20 @@ Device is busy — wait a moment and try again.	Cast		L’appareil est occupé �
 Device is busy — wait ~{n} min and try again.	Cast		L’appareil est occupé — patientez ~{n} min et réessayez.
 Device is busy — wait {n}s and try again.	Cast		L’appareil est occupé — patientez {n} s et réessayez.
 PIN expired — enter the new code.	Cast		Code PIN expiré — saisissez le nouveau code.
+AirPlay — RenkuOS	Cast		AirPlay — RenkuOS
+AirPlay — {peer}	Cast		AirPlay — {peer}
+Screen Mirroring	Cast		Recopie d’écran
+Disconnect	Cast		Déconnecter
+Disconnected	Cast		Déconnecté
+Could not reach the device. Check that it is turned on and on the same Wi-Fi.	Cast		Impossible de joindre l’appareil. Vérifiez qu’il est allumé et sur le même Wi-Fi.
+The device took too long to respond. Try again.	Cast		L’appareil a mis trop de temps à répondre. Réessayez.
+The connection was closed by the device. Try again.	Cast		La connexion a été fermée par l’appareil. Réessayez.
+Could not start screen sharing. Try again.	Cast		Impossible de démarrer le partage d’écran. Réessayez.
+Could not connect to the device. Try again.	Cast		Impossible de se connecter à l’appareil. Réessayez.
+Connection rejected — incorrect PIN.	Cast		Connexion refusée — code PIN incorrect.
+Too many wrong PIN attempts — wait a minute and try again.	Cast		Trop de codes PIN incorrects — patientez une minute et réessayez.
+Blocked a device outside your local Wi-Fi network.	Cast		Un appareil hors de votre réseau Wi-Fi local a été bloqué.
+Receiving is turned off.	Cast		La réception est désactivée.
+Incoming connection was declined.	Cast		La connexion entrante a été refusée.
+Using built-in receiver for photos, videos, and RenkuOS mirroring.	Cast		Utilisation du récepteur intégré pour les photos, vidéos et la recopie RenkuOS.
+Could not start receiving on this network. Try again.	Cast		Impossible de démarrer la réception sur ce réseau. Réessayez.
